@@ -173,6 +173,24 @@ describe('modules/platform/tangled/tangled-helper', () => {
       });
     });
 
+    it('falls back to getBranchHead when the list omits the default branch oid', async () => {
+      httpMocks.getJsonUnchecked
+        .mockResolvedValueOnce({
+          body: {
+            defaultBranch: 'main',
+            branches: [],
+          },
+        })
+        .mockResolvedValueOnce({
+          body: { oid: 'b'.repeat(40) },
+        });
+
+      await expect(helper.getDefaultBranch(repoDid, appview)).resolves.toEqual({
+        name: 'main',
+        hash: 'b'.repeat(40),
+      });
+    });
+
     it('throws when there is no default branch', async () => {
       httpMocks.getJsonUnchecked.mockResolvedValueOnce({ body: {} });
       await expect(helper.getDefaultBranch(repoDid, appview)).rejects.toThrow(

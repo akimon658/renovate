@@ -262,8 +262,11 @@ export async function getDefaultBranch(
     throw new Error(`Could not determine default branch for ${repoDid}`);
   }
   const branch = res.body.branches?.find((b) => b.name === name);
+  if (branch?.oid) {
+    return { name, hash: branch.oid };
+  }
   // Fall back to a direct ref lookup when the list omits the OID.
-  const hash = branch?.oid ?? (await getBranchHead(repoDid, name, appview));
+  const hash = await getBranchHead(repoDid, name, appview);
   return { name, hash };
 }
 
