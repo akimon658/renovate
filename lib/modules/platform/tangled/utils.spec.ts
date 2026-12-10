@@ -1,10 +1,12 @@
 import { partial } from '../../../../test/util.ts';
 import { getPrBodyStruct } from '../pr-body.ts';
-import type { TangledPull } from './types.ts';
+import type { TangledIssue, TangledPull } from './types.ts';
 import {
+  extractLabelKeys,
   rkeyFromUri,
   ticketNumberToPrNumber,
   tidToNumber,
+  toRenovateIssue,
   toRenovatePr,
 } from './utils.ts';
 
@@ -198,6 +200,103 @@ describe('modules/platform/tangled/utils', () => {
     it('includes sourceRepo from the latest round', () => {
       const pr = toRenovatePr(basePull);
       expect(pr!.sourceRepo).toBe('did:plc:repo');
+    });
+  });
+
+  describe('extractLabelKeys', () => {
+    it('returns label keys from tangledLabels', () => {
+      const keys = extractLabelKeys({
+        tangledLabels: [
+          { $type: 'org.tangled.label.defs#labelToken', key: 'deps' },
+          null,
+          { $type: 'org.tangled.label.defs#labelToken', key: '' },
+          { $type: 'org.tangled.label.defs#labelToken' },
+          { $type: 'org.tangled.label.defs#labelToken', key: 'renovate' },
+        ],
+      });
+
+      expect(keys).toEqual(['deps', 'renovate']);
+    });
+
+    it('returns empty array when tangledLabels is absent or not an array', () => {
+      expect(extractLabelKeys(undefined)).toEqual([]);
+      expect(extractLabelKeys({})).toEqual([]);
+      expect(extractLabelKeys({ tangledLabels: 'invalid' })).toEqual([]);
+    });
+  });
+
+  describe('toRenovateIssue', () => {
+    const baseIssue: TangledIssue = partial<TangledIssue>({
+      uri: 'at://did:plc:repo/org.tangled.track.ticket/42',
+      cid: 'bafyissue',
+      rkey: '42',
+      record: ticketRecord({
+        targetBranch: undefined,
+        title: {
+          $type: 'org.tangled.markup.markdown#inline',
+          text: 'Dependency Dashboard',
+        },
+        body: {
+          $type: 'org.tangled.markup.markdown',
+          text: 'Dashboard body',
+        },
+      }),
+      status: 'open',
+    });
+
+    it('converts an open issue to a Renovate Issue', () => {
+      const issue = toRenovateIssue(baseIssue);
+
+      expect(issue).toEqual({
+        number: 42,
+        title: 'Dependency Dashboard',
+        body: 'Dashboard body',
+        state: 'open',
+        createdAt: '2025-01-01T00:00:00.000Z',
+      });
+    });
+
+    it('converts a closed issue', () => {
+      const issue = toRenovateIssue(
+        partial<TangledIssue>({ ...baseIssue, status: 'closed' }),
+      );
+
+      expect(issue).not.toBeNull();
+      expect(issue!.state).toBe('closed');
+    });
+
+    it('returns null when targetBranch is set', () => {
+      const issue = toRenovateIssue(
+        partial<TangledIssue>({
+          ...baseIssue,
+          record: ticketRecord({ targetBranch: 'main' }),
+        }),
+      );
+
+      expect(issue).toBeNull();
+    });
+
+    it('returns null for an unparseable rkey', () => {
+      const issue = toRenovateIssue(
+        partial<TangledIssue>({ ...baseIssue, rkey: 'not-valid' }),
+      );
+
+      expect(issue).toBeNull();
+    });
+
+    it('falls back to empty body when body is missing', () => {
+      const issue = toRenovateIssue(
+        partial<TangledIssue>({
+          ...baseIssue,
+          record: ticketRecord({
+            targetBranch: undefined,
+            body: undefined,
+          }),
+        }),
+      );
+
+      expect(issue).not.toBeNull();
+      expect(issue!.body).toBe('');
     });
   });
 });

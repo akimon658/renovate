@@ -1,9 +1,9 @@
-import { isString } from '@sindresorhus/is';
+import { isPlainObject, isString } from '@sindresorhus/is';
 import { regEx } from '../../../util/regex.ts';
 import type { LongCommitSha } from '../../../util/schema-utils/git.ts';
 import { getPrBodyStruct } from '../pr-body.ts';
-import type { Pr } from '../types.ts';
-import type { TangledPull } from './types.ts';
+import type { Issue, Pr } from '../types.ts';
+import type { TangledIssue, TangledPull } from './types.ts';
 
 /**
  * Base-32 sortable charset used by AT Protocol TIDs.
@@ -139,5 +139,50 @@ export function toRenovatePr(pull: TangledPull): Pr | null {
     createdAt: record.createdAt,
     sourceRepo,
     sha: latestRound?.head?.oid as LongCommitSha | undefined,
+  };
+}
+
+/**
+ * Extract label definition rkeys from a ticket record's `tangledLabels`.
+ */
+export function extractLabelKeys(record: unknown): string[] {
+  if (!isPlainObject(record) || !Array.isArray(record.tangledLabels)) {
+    return [];
+  }
+  const keys: string[] = [];
+  for (const token of record.tangledLabels) {
+    if (isPlainObject(token) && isString(token.key) && token.key.length > 0) {
+      keys.push(token.key);
+    }
+  }
+  return keys;
+}
+
+/**
+ * Convert a TangledIssue to Renovate's Issue type.
+ */
+export function toRenovateIssue(issue: TangledIssue): Issue | null {
+  const record = issue.record as unknown as {
+    targetBranch?: string;
+    title?: string | { text?: string };
+    body?: string | { text?: string };
+    createdAt?: string;
+  };
+
+  if (record.targetBranch) {
+    return null;
+  }
+
+  const number = ticketNumberToPrNumber(issue.rkey);
+  if (!Number.isSafeInteger(number) || number <= 0) {
+    return null;
+  }
+
+  return {
+    number,
+    title: ticketText(record.title),
+    body: ticketText(record.body),
+    state: issue.status === 'open' ? 'open' : 'closed',
+    createdAt: record.createdAt,
   };
 }

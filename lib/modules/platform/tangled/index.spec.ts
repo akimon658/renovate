@@ -3,7 +3,7 @@ import { GlobalConfig } from '../../../config/global.ts';
 import { repoFingerprint } from '../util.ts';
 import * as tangled from './index.ts';
 import * as helper from './tangled-helper.ts';
-import type { TangledPull, TangledRepoRef } from './types.ts';
+import type { TangledIssue, TangledPull, TangledRepoRef } from './types.ts';
 
 vi.mock('../../../util/git/index.ts');
 vi.mock('./tangled-helper.ts');
@@ -53,6 +53,32 @@ function mockPull(overrides?: Partial<TangledPull>): TangledPull {
     rkey: mockRkey,
     record: mockTicketRecord(),
     rounds: [mockRound()],
+    status: 'open',
+    ...overrides,
+  };
+}
+
+function mockIssue(
+  overrides?: Partial<TangledIssue>,
+  recordOverrides?: Record<string, unknown>,
+): TangledIssue {
+  const rkey = overrides?.rkey ?? '42';
+  return {
+    uri: `at://did:plc:repo123/org.tangled.track.ticket/${rkey}`,
+    cid: 'bafyissue',
+    rkey,
+    record: mockTicketRecord({
+      targetBranch: undefined,
+      title: {
+        $type: 'org.tangled.markup.markdown#inline',
+        text: 'Dependency Dashboard',
+      },
+      body: {
+        $type: 'org.tangled.markup.markdown',
+        text: 'Dashboard body',
+      },
+      ...recordOverrides,
+    }),
     status: 'open',
     ...overrides,
   };
@@ -145,6 +171,17 @@ describe('modules/platform/tangled/index', () => {
       ).rejects.toThrow('Invalid tangledAppviewUrl');
     });
 
+    it('should throw on invalid tangledWebUrl', async () => {
+      await expect(
+        tangled.initPlatform({
+          username: 'user',
+          password: 'pass',
+          gitAuthor: 'User <user@example.com>',
+          tangledWebUrl: 'tangled.org',
+        }),
+      ).rejects.toThrow('Invalid tangledWebUrl');
+    });
+
     it('should throw on invalid tangledSshHost', async () => {
       await expect(
         tangled.initPlatform({
@@ -173,6 +210,7 @@ describe('modules/platform/tangled/index', () => {
         password: 'pass',
         gitAuthor: 'User <user@example.com>',
         tangledAppviewUrl: 'https://bobbin.example.com',
+        tangledWebUrl: 'https://tangled.example.com',
         tangledSshHost: 'knot.example.com',
         tangledSshPort: 2222,
       });
@@ -1021,6 +1059,479 @@ describe('modules/platform/tangled/index', () => {
     });
   });
 
+  describe('getIssueList()', () => {
+    it('lists, converts, filters invalid issues, and caches results', async () => {
+      await initFakeRepo();
+      helperMock.listIssueRecords.mockResolvedValueOnce([
+        mockIssue({ rkey: '42' }),
+        mockIssue({ rkey: 'invalid-rkey' }),
+      ]);
+
+      const first = await tangled.getIssueList();
+      const second = await tangled.getIssueList();
+
+      expect(first).toEqual([
+        {
+          number: 42,
+          title: 'Dependency Dashboard',
+          body: 'Dashboard body',
+          state: 'open',
+          createdAt: '2025-01-01T00:00:00.000Z',
+        },
+      ]);
+      expect(second).toBe(first);
+      expect(helperMock.listIssueRecords).toHaveBeenCalledTimes(1);
+      expect(helperMock.listIssueRecords).toHaveBeenCalledWith(
+        'did:plc:repo123',
+        'https://api.tangled.org/',
+      );
+    });
+  });
+
+  describe('getIssue()', () => {
+    it('returns cached issue when memCache is true', async () => {
+      await initFakeRepo();
+      helperMock.listIssueRecords.mockResolvedValueOnce([
+        mockIssue({ rkey: '42' }),
+      ]);
+
+      const issue = await tangled.getIssue!(42);
+
+      expect(issue).toMatchObject({
+        number: 42,
+        title: 'Dependency Dashboard',
+        body: 'Dashboard body',
+      });
+      expect(helperMock.getIssueRecord).not.toHaveBeenCalled();
+    });
+
+    it('falls back to knot when issue is not in cache and upserts it', async () => {
+      await initFakeRepo();
+      helperMock.listIssueRecords.mockResolvedValueOnce([]);
+      helperMock.getIssueRecord.mockResolvedValueOnce(
+        mockIssue({ rkey: '99' }),
+      );
+
+      const issue = await tangled.getIssue!(99);
+      const cached = await tangled.getIssueList();
+
+      expect(issue).toMatchObject({ number: 99 });
+      expect(cached).toHaveLength(1);
+      expect(cached[0].number).toBe(99);
+      expect(helperMock.getIssueRecord).toHaveBeenCalledWith(
+        'did:plc:repo123',
+        'https://knot.example.com',
+        '99',
+      );
+    });
+
+    it('bypasses cache when memCache is false and updates cached entry', async () => {
+      await initFakeRepo();
+      helperMock.listIssueRecords.mockResolvedValueOnce([
+        mockIssue({ rkey: '42' }, { body: { text: 'Old body' } }),
+      ]);
+      await tangled.getIssueList();
+      helperMock.getIssueRecord.mockResolvedValueOnce(
+        mockIssue({ rkey: '42' }, { body: { text: 'Checked body' } }),
+      );
+
+      const fresh = await tangled.getIssue!(42, false);
+      const cached = await tangled.getIssue!(42, true);
+
+      expect(fresh?.body).toBe('Checked body');
+      expect(cached?.body).toBe('Checked body');
+    });
+
+    it('fetches directly when cache has not been populated yet', async () => {
+      await initFakeRepo();
+      helperMock.getIssueRecord.mockResolvedValueOnce(
+        mockIssue({ rkey: '55' }),
+      );
+
+      const fresh = await tangled.getIssue!(55, false);
+
+      expect(fresh?.number).toBe(55);
+      expect(helperMock.listIssueRecords).not.toHaveBeenCalled();
+    });
+
+    it('returns null when knot record is missing or invalid', async () => {
+      await initFakeRepo();
+      helperMock.getIssueRecord
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(mockIssue({ rkey: 'bad-rkey' }));
+
+      await expect(tangled.getIssue!(99, false)).resolves.toBeNull();
+      await expect(tangled.getIssue!(100, false)).resolves.toBeNull();
+    });
+  });
+
+  describe('findIssue()', () => {
+    it('finds an open issue by title and ignores closed issues', async () => {
+      await initFakeRepo();
+      helperMock.listIssueRecords.mockResolvedValueOnce([
+        mockIssue({ rkey: '40', status: 'closed' }),
+        mockIssue({ rkey: '42', status: 'open' }),
+      ]);
+
+      const found = await tangled.findIssue('Dependency Dashboard');
+
+      expect(found).toMatchObject({ number: 42, state: 'open' });
+    });
+
+    it('returns null when no open matching issue exists', async () => {
+      await initFakeRepo();
+      helperMock.listIssueRecords.mockResolvedValueOnce([
+        mockIssue({ rkey: '40', status: 'closed' }),
+      ]);
+
+      await expect(
+        tangled.findIssue('Dependency Dashboard'),
+      ).resolves.toBeNull();
+    });
+  });
+
+  describe('ensureIssue()', () => {
+    it('creates a new issue with resolved labels and caches it for findIssue', async () => {
+      await initFakeRepo();
+      helperMock.listIssueRecords.mockResolvedValueOnce([]);
+      helperMock.resolveLabelKeys.mockResolvedValueOnce(['deps']);
+      helperMock.createIssueRecord.mockResolvedValueOnce({
+        uri: 'at://did:plc:repo123/org.tangled.track.ticket/45',
+        cid: 'cid-45',
+        rkey: '45',
+      });
+
+      const result = await tangled.ensureIssue({
+        title: 'Dependency Dashboard',
+        body: 'Initial body',
+        labels: ['dependencies'],
+      });
+      const found = await tangled.findIssue('Dependency Dashboard');
+
+      expect(result).toBe('created');
+      expect(helperMock.resolveLabelKeys).toHaveBeenCalledWith(
+        'https://api.tangled.org/',
+        'did:plc:repo123',
+        ['dependencies'],
+      );
+      expect(helperMock.createIssueRecord).toHaveBeenCalledWith(
+        'did:plc:repo123',
+        'https://knot.example.com',
+        'Dependency Dashboard',
+        'Initial body',
+        ['deps'],
+      );
+      expect(found).toMatchObject({
+        number: 45,
+        title: 'Dependency Dashboard',
+        body: 'Initial body',
+        state: 'open',
+      });
+    });
+
+    it('returns null when created rkey cannot produce a valid issue number', async () => {
+      await initFakeRepo();
+      helperMock.listIssueRecords.mockResolvedValueOnce([]);
+      helperMock.createIssueRecord.mockResolvedValueOnce({
+        uri: 'at://did:plc:repo123/org.tangled.track.ticket/bad-rkey',
+        cid: 'cid-bad',
+        rkey: 'bad-rkey',
+      });
+
+      const result = await tangled.ensureIssue({
+        title: 'Dependency Dashboard',
+        body: 'Body',
+      });
+
+      expect(result).toBeNull();
+    });
+
+    it('returns null when existing open issue is already up to date', async () => {
+      await initFakeRepo();
+      const existing = mockIssue(
+        { rkey: '42', status: 'open' },
+        {
+          tangledLabels: [
+            { $type: 'org.tangled.label.defs#labelToken', key: 'deps' },
+          ],
+        },
+      );
+      helperMock.listIssueRecords.mockResolvedValueOnce([existing]);
+      helperMock.resolveLabelKeys.mockResolvedValueOnce(['deps']);
+      helperMock.getIssueRecord.mockResolvedValueOnce(existing);
+
+      const result = await tangled.ensureIssue({
+        title: 'Dependency Dashboard',
+        body: 'Dashboard body',
+        labels: ['dependencies'],
+      });
+
+      expect(result).toBeNull();
+      expect(helperMock.updateIssueRecord).not.toHaveBeenCalled();
+    });
+
+    it('updates an existing open issue when body or labels changed', async () => {
+      await initFakeRepo();
+      const existing = mockIssue(
+        { rkey: '42', status: 'open' },
+        {
+          tangledLabels: [
+            { $type: 'org.tangled.label.defs#labelToken', key: 'old-label' },
+          ],
+        },
+      );
+      helperMock.listIssueRecords.mockResolvedValueOnce([existing]);
+      helperMock.resolveLabelKeys.mockResolvedValueOnce(['new-label']);
+      helperMock.getIssueRecord.mockResolvedValueOnce(existing);
+
+      const result = await tangled.ensureIssue({
+        title: 'Dependency Dashboard',
+        body: 'Dashboard body',
+        labels: ['renovate'],
+      });
+
+      expect(result).toBe('updated');
+      expect(helperMock.updateIssueRecord).toHaveBeenCalledWith(
+        'did:plc:repo123',
+        'https://knot.example.com',
+        '42',
+        {
+          title: 'Dependency Dashboard',
+          body: 'Dashboard body',
+          state: 'open',
+          labelKeys: ['new-label'],
+        },
+      );
+    });
+
+    it('updates when label count differs', async () => {
+      await initFakeRepo();
+      const existing = mockIssue({ rkey: '42', status: 'open' });
+      helperMock.listIssueRecords.mockResolvedValueOnce([existing]);
+      helperMock.resolveLabelKeys.mockResolvedValueOnce(['deps']);
+      helperMock.getIssueRecord.mockResolvedValueOnce(existing);
+
+      const result = await tangled.ensureIssue({
+        title: 'Dependency Dashboard',
+        body: 'Dashboard body',
+        labels: ['dependencies'],
+      });
+
+      expect(result).toBe('updated');
+    });
+
+    it('reuses issue matching reuseTitle and renames it', async () => {
+      await initFakeRepo();
+      const legacy = mockIssue(
+        { rkey: '7', status: 'open' },
+        {
+          title: { text: 'Update Dependencies (Renovate Bot)' },
+          body: { text: 'Old body' },
+        },
+      );
+      helperMock.listIssueRecords.mockResolvedValueOnce([legacy]);
+      helperMock.getIssueRecord.mockResolvedValueOnce(legacy);
+
+      const result = await tangled.ensureIssue({
+        title: 'Dependency Dashboard',
+        reuseTitle: 'Update Dependencies (Renovate Bot)',
+        body: 'New body',
+      });
+
+      expect(result).toBe('updated');
+      expect(helperMock.updateIssueRecord).toHaveBeenCalledWith(
+        'did:plc:repo123',
+        'https://knot.example.com',
+        '7',
+        {
+          title: 'Dependency Dashboard',
+          body: 'New body',
+          state: 'open',
+        },
+      );
+    });
+
+    it('closes duplicate open issues while updating the active one', async () => {
+      await initFakeRepo();
+      const active = mockIssue(
+        { rkey: '42', status: 'open' },
+        { body: { text: 'Old' } },
+      );
+      const duplicate = mockIssue({ rkey: '41', status: 'open' });
+      helperMock.listIssueRecords.mockResolvedValueOnce([active, duplicate]);
+      helperMock.getIssueRecord.mockResolvedValueOnce(active);
+
+      const result = await tangled.ensureIssue({
+        title: 'Dependency Dashboard',
+        body: 'New',
+      });
+
+      expect(result).toBe('updated');
+      expect(helperMock.updateIssueRecord).toHaveBeenNthCalledWith(
+        1,
+        'did:plc:repo123',
+        'https://knot.example.com',
+        '41',
+        { state: 'closed' },
+      );
+      expect(helperMock.updateIssueRecord).toHaveBeenNthCalledWith(
+        2,
+        'did:plc:repo123',
+        'https://knot.example.com',
+        '42',
+        {
+          title: 'Dependency Dashboard',
+          body: 'New',
+          state: 'open',
+        },
+      );
+    });
+
+    it('reopens a previously closed issue when shouldReOpen is true', async () => {
+      await initFakeRepo();
+      const closed = mockIssue({ rkey: '42', status: 'closed' });
+      helperMock.listIssueRecords.mockResolvedValueOnce([closed]);
+      helperMock.getIssueRecord.mockResolvedValueOnce(closed);
+
+      const result = await tangled.ensureIssue({
+        title: 'Dependency Dashboard',
+        body: 'Dashboard body',
+        shouldReOpen: true,
+      });
+
+      expect(result).toBe('updated');
+      expect(helperMock.updateIssueRecord).toHaveBeenCalledWith(
+        'did:plc:repo123',
+        'https://knot.example.com',
+        '42',
+        {
+          title: 'Dependency Dashboard',
+          body: 'Dashboard body',
+          state: 'open',
+        },
+      );
+    });
+
+    it('skips when issue is closed and once is true', async () => {
+      await initFakeRepo();
+      helperMock.listIssueRecords.mockResolvedValueOnce([
+        mockIssue({ rkey: '42', status: 'closed' }),
+      ]);
+
+      const result = await tangled.ensureIssue({
+        title: 'Dependency Dashboard',
+        body: 'Dashboard body',
+        once: true,
+      });
+
+      expect(result).toBeNull();
+      expect(helperMock.updateIssueRecord).not.toHaveBeenCalled();
+      expect(helperMock.createIssueRecord).not.toHaveBeenCalled();
+    });
+
+    it('creates a new issue when closed and shouldReOpen is false', async () => {
+      await initFakeRepo();
+      const closed = mockIssue({ rkey: '42', status: 'closed' });
+      helperMock.listIssueRecords.mockResolvedValueOnce([closed]);
+      helperMock.getIssueRecord.mockResolvedValueOnce(closed);
+      helperMock.createIssueRecord.mockResolvedValueOnce({
+        uri: 'at://did:plc:repo123/org.tangled.track.ticket/43',
+        cid: 'cid-43',
+        rkey: '43',
+      });
+
+      const result = await tangled.ensureIssue({
+        title: 'Dependency Dashboard',
+        body: 'New body',
+        shouldReOpen: false,
+      });
+
+      expect(result).toBe('created');
+      expect(helperMock.updateIssueRecord).not.toHaveBeenCalled();
+      expect(helperMock.createIssueRecord).toHaveBeenCalledTimes(1);
+    });
+
+    it('creates a new issue when reuseTitle does not match any existing issue', async () => {
+      await initFakeRepo();
+      helperMock.listIssueRecords.mockResolvedValueOnce([]);
+      helperMock.createIssueRecord.mockResolvedValueOnce({
+        uri: 'at://did:plc:repo123/org.tangled.track.ticket/44',
+        cid: 'cid-44',
+        rkey: '44',
+      });
+
+      const result = await tangled.ensureIssue({
+        title: 'Dependency Dashboard',
+        reuseTitle: 'Old Dashboard',
+        body: 'Fresh body',
+      });
+
+      expect(result).toBe('created');
+      expect(helperMock.createIssueRecord).toHaveBeenCalledWith(
+        'did:plc:repo123',
+        'https://knot.example.com',
+        'Dependency Dashboard',
+        'Fresh body',
+        undefined,
+      );
+    });
+
+    it('falls back to cached issue fields when getIssueRecord returns null', async () => {
+      await initFakeRepo();
+      helperMock.listIssueRecords.mockResolvedValueOnce([
+        mockIssue({ rkey: '42', status: 'open' }),
+      ]);
+      helperMock.getIssueRecord.mockResolvedValueOnce(null);
+
+      const result = await tangled.ensureIssue({
+        title: 'Dependency Dashboard',
+        body: 'Dashboard body',
+      });
+
+      expect(result).toBeNull();
+      expect(helperMock.updateIssueRecord).not.toHaveBeenCalled();
+    });
+
+    it('returns null and logs warning on API error', async () => {
+      await initFakeRepo();
+      helperMock.listIssueRecords.mockRejectedValueOnce(new Error('boom'));
+
+      const result = await tangled.ensureIssue({
+        title: 'Dependency Dashboard',
+        body: 'Body',
+      });
+
+      expect(result).toBeNull();
+    });
+  });
+
+  describe('ensureIssueClosing()', () => {
+    it('closes matching open issues and updates cache', async () => {
+      await initFakeRepo();
+      helperMock.listIssueRecords.mockResolvedValueOnce([
+        mockIssue({ rkey: '42', status: 'open' }),
+        mockIssue({ rkey: '41', status: 'closed' }),
+        mockIssue(
+          { rkey: '40', status: 'open' },
+          { title: { text: 'Other Issue' } },
+        ),
+      ]);
+
+      await tangled.ensureIssueClosing('Dependency Dashboard');
+
+      expect(helperMock.updateIssueRecord).toHaveBeenCalledTimes(1);
+      expect(helperMock.updateIssueRecord).toHaveBeenCalledWith(
+        'did:plc:repo123',
+        'https://knot.example.com',
+        '42',
+        { state: 'closed' },
+      );
+      await expect(
+        tangled.findIssue('Dependency Dashboard'),
+      ).resolves.toBeNull();
+    });
+  });
+
   describe('stub methods', () => {
     it('setBranchStatus resolves', async () => {
       await expect(
@@ -1039,26 +1550,6 @@ describe('modules/platform/tangled/index', () => {
 
     it('addAssignees resolves', async () => {
       await expect(tangled.addAssignees(1, ['user'])).resolves.toBeUndefined();
-    });
-
-    it('findIssue returns null', async () => {
-      await expect(tangled.findIssue('title')).resolves.toBeNull();
-    });
-
-    it('getIssueList returns empty', async () => {
-      await expect(tangled.getIssueList()).resolves.toEqual([]);
-    });
-
-    it('ensureIssue returns null', async () => {
-      await expect(
-        tangled.ensureIssue({ title: 't', body: 'b' }),
-      ).resolves.toBeNull();
-    });
-
-    it('ensureIssueClosing resolves', async () => {
-      await expect(
-        tangled.ensureIssueClosing('title'),
-      ).resolves.toBeUndefined();
     });
 
     it('ensureComment returns true', async () => {
@@ -1106,8 +1597,58 @@ describe('modules/platform/tangled/index', () => {
       expect(result).toBe('adding the _rebase_ label');
     });
 
-    it('maxBodyLength returns large number', () => {
-      expect(tangled.maxBodyLength()).toBe(1_000_000);
+    it('massageMarkdown strips Dependency Dashboard checkboxes and instructions', () => {
+      const body = [
+        'The following updates have all been created. To force a retry/rebase of any, click on a checkbox below.',
+        '',
+        ' - [ ] <!-- rebase-branch=renovate/foo -->[Update foo](../pull/12)',
+        ' - [ ] <!-- rebase-all-open-prs -->**Click on this checkbox to rebase all open PRs at once**',
+      ].join('\n');
+
+      const result = tangled.massageMarkdown(body);
+
+      expect(result).toBe(
+        [
+          'The following updates have all been created.',
+          '',
+          ' - [Update foo](../pulls/12)',
+          '',
+        ].join('\n'),
+      );
+    });
+
+    it('massageMarkdown rewrites pull and issue links to full tangled.org URLs when repo is initialized', async () => {
+      await initFakeRepo();
+
+      const result = tangled.massageMarkdown(
+        'See [Update foo](../pull/12) and [Dependency Dashboard](../issues/42)',
+      );
+
+      expect(result).toBe(
+        'See [Update foo](https://tangled.org/owner.bsky.social/my-repo/pulls/12) and [Dependency Dashboard](https://tangled.org/owner.bsky.social/my-repo/issues/42)',
+      );
+    });
+
+    it('massageMarkdown uses custom tangledWebUrl for pull and issue links', async () => {
+      await tangled.initPlatform({
+        username: 'user',
+        password: 'pass',
+        gitAuthor: 'User <user@example.com>',
+        tangledWebUrl: 'https://tangled.example.com',
+      });
+      await initFakeRepo();
+
+      const result = tangled.massageMarkdown(
+        'See [Update foo](../pull/12) and [Dependency Dashboard](../issues/42)',
+      );
+
+      expect(result).toBe(
+        'See [Update foo](https://tangled.example.com/owner.bsky.social/my-repo/pulls/12) and [Dependency Dashboard](https://tangled.example.com/owner.bsky.social/my-repo/issues/42)',
+      );
+    });
+
+    it('maxBodyLength returns 50_000', () => {
+      expect(tangled.maxBodyLength()).toBe(50_000);
     });
   });
 });

@@ -1754,6 +1754,15 @@ const options: Readonly<RenovateOptions>[] = [
     globalOnly: true,
   },
   {
+    name: 'tangledWebUrl',
+    description:
+      'The web frontend URL for Tangled, used to build PR and issue links in Markdown bodies.',
+    type: 'string',
+    default: 'https://tangled.org/',
+    supportedPlatforms: ['tangled'],
+    globalOnly: true,
+  },
+  {
     name: 'autoApprove',
     scopes: sharedScopes,
     description: 'Set to `true` to automatically approve PRs.',

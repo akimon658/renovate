@@ -19,6 +19,8 @@ export interface PlatformParams {
   tangledSshHost?: string;
   /** Tangled only: knotserver SSH port for git operations. */
   tangledSshPort?: number;
+  /** Tangled only: web frontend URL for PR/issue links. */
+  tangledWebUrl?: string;
 }
 
 export interface PlatformResult {

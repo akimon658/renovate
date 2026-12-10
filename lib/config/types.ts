@@ -291,6 +291,7 @@ export interface RepoGlobalConfig extends GlobalInheritableConfig {
   tangledAppviewUrl?: string;
   tangledSshHost?: string;
   tangledSshPort?: number;
+  tangledWebUrl?: string;
 }
 
 /**

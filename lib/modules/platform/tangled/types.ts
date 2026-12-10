@@ -34,8 +34,8 @@ export interface TangledRepoRef {
 export type TangledPatch = OrgTangledReviewPatch.Main;
 
 /**
- * A single `org.tangled.track.ticket` record acting as a pull request
- * (i.e. with `targetBranch` set).
+ * A single `org.tangled.track.ticket` record (an issue, or a pull request
+ * when `targetBranch` is set).
  */
 export type TangledTicket = OrgTangledTrackTicket.Main;
 
@@ -54,6 +54,28 @@ export interface TangledPull {
 }
 
 export type TangledPullStatus = 'open' | 'closed' | 'merged';
+
+/**
+ * Represents a Tangled issue (a ticket without `targetBranch`).
+ */
+export interface TangledIssue {
+  uri: string;
+  cid: string;
+  /** Ticket record key: the issue number shown on tangled.org (e.g. "92"). */
+  rkey: string;
+  record: TangledTicket;
+  status: TangledIssueStatus;
+}
+
+export type TangledIssueStatus = 'open' | 'closed';
+
+/**
+ * A label token stored in `org.tangled.track.ticket.tangledLabels`.
+ */
+export interface TangledLabelToken {
+  $type: 'org.tangled.label.defs#labelToken';
+  key: string;
+}
 
 /**
  * A label currently applied to a pull request.
