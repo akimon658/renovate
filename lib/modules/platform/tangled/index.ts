@@ -30,7 +30,13 @@ import { repoFingerprint } from '../util.ts';
 import { smartTruncate } from '../utils/pr-body.ts';
 import * as helper from './tangled-helper.ts';
 import type { TangledLabel, TangledPull, TangledRepoConfig } from './types.ts';
-import { ticketNumberToPrNumber, toRenovatePr } from './utils.ts';
+import {
+  extractLabelKeys,
+  ticketNumberToPrNumber,
+  ticketText,
+  toRenovateIssue,
+  toRenovatePr,
+} from './utils.ts';
 
 export const id = 'tangled';
 
@@ -42,12 +48,15 @@ const defaults = {
 
 let config: TangledRepoConfig = {} as any;
 let cachedPrList: Pr[] | null = null;
+let cachedIssueList: Issue[] | null = null;
 // Map from derived PR number → AT-URI for lookup
 const prNumberToUri = new Map<number, string>();
 // Map from derived PR number → rkey (ticket number) for record operations
 const prNumberToRkey = new Map<number, string>();
 // Map from derived PR number → currently applied labels
 const prNumberToLabels = new Map<number, TangledLabel[]>();
+// Map from derived issue number → rkey (ticket number) for record operations
+const issueNumberToRkey = new Map<number, string>();
 
 export function resetPlatform(): void {
   defaults.appview = 'https://api.tangled.org/';
@@ -55,10 +64,42 @@ export function resetPlatform(): void {
   defaults.sshPort = 22;
   config = {} as any;
   cachedPrList = null;
+  cachedIssueList = null;
   prNumberToUri.clear();
   prNumberToRkey.clear();
   prNumberToLabels.clear();
+  issueNumberToRkey.clear();
   helper.resetHelper();
+}
+
+function resolveIssueRkey(number: number): string {
+  return issueNumberToRkey.get(number) ?? String(number);
+}
+
+function upsertCachedIssue(issue: Issue): void {
+  if (!cachedIssueList) {
+    return;
+  }
+  const idx = cachedIssueList.findIndex((i) => i.number === issue.number);
+  if (idx >= 0) {
+    cachedIssueList[idx] = issue;
+  } else {
+    cachedIssueList.unshift(issue);
+  }
+}
+
+function haveSameElements(a: string[], b: string[]): boolean {
+  const setA = new Set(a);
+  const setB = new Set(b);
+  if (setA.size !== setB.size) {
+    return false;
+  }
+  for (const item of setA) {
+    if (!setB.has(item)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function matchesState(actual: string, expected: string): boolean {
@@ -220,8 +261,10 @@ const platform: Platform = {
     config = {} as any;
     config.repository = repository;
     cachedPrList = null;
+    cachedIssueList = null;
     prNumberToUri.clear();
     prNumberToRkey.clear();
+    issueNumberToRkey.clear();
 
     // Parse repository identifier: "handle/repo-name"
     const parts = repository.split('/');
@@ -621,22 +664,231 @@ const platform: Platform = {
     }
   },
 
-  findIssue(_title: string): Promise<Issue | null> {
-    return Promise.resolve(null);
+  async getIssueList(): Promise<Issue[]> {
+    if (cachedIssueList) {
+      return cachedIssueList;
+    }
+
+    const tangledIssues = await helper.listIssueRecords(
+      config.repoDid,
+      defaults.appview,
+    );
+    issueNumberToRkey.clear();
+    const issues: Issue[] = [];
+    for (const tangledIssue of tangledIssues) {
+      const issue = toRenovateIssue(tangledIssue);
+      if (issue) {
+        issueNumberToRkey.set(issue.number!, tangledIssue.rkey);
+        issues.push(issue);
+      }
+    }
+    cachedIssueList = issues;
+    logger.debug(
+      `Retrieved ${cachedIssueList.length} issues for ${config.repository}`,
+    );
+    return cachedIssueList;
   },
 
-  getIssueList(): Promise<Issue[]> {
-    return Promise.resolve([]);
+  async getIssue(number: number, memCache = true): Promise<Issue | null> {
+    if (memCache) {
+      const issueList = await platform.getIssueList();
+      const cached = issueList.find((i) => i.number === number);
+      if (cached) {
+        return cached;
+      }
+    }
+
+    const rkey = resolveIssueRkey(number);
+    const tangledIssue = await helper.getIssueRecord(
+      config.repoDid,
+      config.knotUrl,
+      rkey,
+    );
+    if (!tangledIssue) {
+      return null;
+    }
+
+    const issue = toRenovateIssue(tangledIssue);
+    if (!issue) {
+      return null;
+    }
+
+    issueNumberToRkey.set(issue.number!, tangledIssue.rkey);
+    upsertCachedIssue(issue);
+    return issue;
   },
 
-  ensureIssue(
-    _issueConfig: EnsureIssueConfig,
-  ): Promise<EnsureIssueResult | null> {
-    return Promise.resolve(null);
+  async findIssue(title: string): Promise<Issue | null> {
+    const issueList = await platform.getIssueList();
+    const issue = issueList.find(
+      (i) => i.state === 'open' && i.title === title,
+    );
+    if (!issue) {
+      return null;
+    }
+    logger.debug(`Found Issue #${issue.number!}`);
+    return issue;
   },
 
-  ensureIssueClosing(_title: string): Promise<void> {
-    return Promise.resolve();
+  async ensureIssue({
+    title,
+    reuseTitle,
+    body: rawBody,
+    labels,
+    once = false,
+    shouldReOpen = true,
+  }: EnsureIssueConfig): Promise<EnsureIssueResult | null> {
+    logger.debug(`ensureIssue(${title})`);
+    const body = sanitize(rawBody);
+    try {
+      const issueList = await platform.getIssueList();
+      let issues = issueList.filter((i) => i.title === title);
+      if (issues.length === 0 && reuseTitle) {
+        issues = issueList.filter((i) => i.title === reuseTitle);
+        if (issues.length > 0) {
+          logger.debug(`Reusing issue title: "${reuseTitle}"`);
+        }
+      }
+
+      let labelKeys: string[] | undefined;
+      if (Array.isArray(labels)) {
+        labelKeys = await helper.resolveLabelKeys(
+          defaults.appview,
+          config.repoDid,
+          labels,
+        );
+      }
+
+      if (issues.length > 0) {
+        let activeIssue = issues.find((i) => i.state === 'open');
+        if (!activeIssue) {
+          if (once) {
+            logger.debug('Issue already closed - skipping update');
+            return null;
+          }
+          if (shouldReOpen) {
+            logger.debug('Reopening previously closed issue');
+          }
+          activeIssue = issues[0];
+        }
+
+        for (const issue of issues) {
+          if (issue.state === 'open' && issue.number !== activeIssue.number) {
+            logger.warn({ issueNo: issue.number }, 'Closing duplicate issue');
+            await helper.updateIssueRecord(
+              config.repoDid,
+              config.knotUrl,
+              resolveIssueRkey(issue.number!),
+              { state: 'closed' },
+            );
+            issue.state = 'closed';
+          }
+        }
+
+        const activeRkey = resolveIssueRkey(activeIssue.number!);
+        const serverIssue = await helper.getIssueRecord(
+          config.repoDid,
+          config.knotUrl,
+          activeRkey,
+        );
+        const currentTitle = serverIssue
+          ? ticketText(serverIssue.record.title)
+          : activeIssue.title;
+        const currentBody = serverIssue
+          ? ticketText(serverIssue.record.body)
+          : activeIssue.body;
+        const currentState = serverIssue
+          ? serverIssue.status
+          : activeIssue.state;
+        const currentLabelKeys = serverIssue
+          ? extractLabelKeys(serverIssue.record)
+          : [];
+        const labelsUnchanged =
+          labelKeys === undefined ||
+          haveSameElements(currentLabelKeys, labelKeys);
+
+        if (
+          currentTitle === title &&
+          currentBody === body &&
+          currentState === 'open' &&
+          labelsUnchanged
+        ) {
+          logger.debug(
+            `Issue #${activeIssue.number!} is open and up to date - nothing to do`,
+          );
+          activeIssue.title = currentTitle;
+          activeIssue.body = currentBody;
+          activeIssue.state = currentState;
+          return null;
+        }
+
+        if (shouldReOpen || currentState === 'open') {
+          logger.debug(`Updating Issue #${activeIssue.number!}`);
+          await helper.updateIssueRecord(
+            config.repoDid,
+            config.knotUrl,
+            activeRkey,
+            {
+              title,
+              body,
+              state: 'open',
+              ...(labelKeys === undefined ? {} : { labelKeys }),
+            },
+          );
+          activeIssue.title = title;
+          activeIssue.body = body;
+          activeIssue.state = 'open';
+          return 'updated';
+        }
+      }
+
+      const created = await helper.createIssueRecord(
+        config.repoDid,
+        config.knotUrl,
+        title,
+        body,
+        labelKeys,
+      );
+      const number = ticketNumberToPrNumber(created.rkey);
+      if (!Number.isSafeInteger(number) || number <= 0) {
+        throw new Error(
+          `Could not derive an issue number from ticket rkey "${created.rkey}"`,
+        );
+      }
+      issueNumberToRkey.set(number, created.rkey);
+      upsertCachedIssue({
+        number,
+        title,
+        body,
+        state: 'open',
+        createdAt: DateTime.utc().toISO(),
+      });
+      logger.info(
+        { issueNumber: number, issueUri: created.uri },
+        'Issue created on Tangled',
+      );
+      return 'created';
+    } catch (err) {
+      logger.warn({ err }, 'Could not ensure issue');
+      return null;
+    }
+  },
+
+  async ensureIssueClosing(title: string): Promise<void> {
+    logger.debug(`ensureIssueClosing(${title})`);
+    const issueList = await platform.getIssueList();
+    for (const issue of issueList) {
+      if (issue.state === 'open' && issue.title === title) {
+        await helper.updateIssueRecord(
+          config.repoDid,
+          config.knotUrl,
+          resolveIssueRkey(issue.number!),
+          { state: 'closed' },
+        );
+        issue.state = 'closed';
+        logger.debug(`Issue closed, issueNo: ${issue.number!}`);
+      }
+    }
   },
 
   ensureComment(_ensureComment: EnsureCommentConfig): Promise<boolean> {
@@ -651,7 +903,7 @@ const platform: Platform = {
     // Tangled PR records live in the repository account on the knot, so only
     // Renovate can edit the body or title. Replace the unusable rebase/retry
     // checkbox with the label maintainers can apply instead.
-    return smartTruncate(prBody, platform.maxBodyLength())
+    let body = prBody
       .replace(
         'you tick the rebase/retry checkbox',
         `you add the _${rebaseLabel}_ label`,
@@ -661,6 +913,19 @@ const platform: Platform = {
         `adding the _${rebaseLabel}_ label`,
       )
       .replace(regEx(`\n---\n\n.*?<!-- rebase-check -->.*?\n`), '');
+
+    if (config.repository) {
+      body = body
+        .replace(regEx(/\]\(\.\.\/pull\//g), `](/${config.repository}/pulls/`)
+        .replace(
+          regEx(/\]\(\.\.\/issues\//g),
+          `](/${config.repository}/issues/`,
+        );
+    } else {
+      body = body.replace(regEx(/\]\(\.\.\/pull\//g), '](../pulls/');
+    }
+
+    return smartTruncate(body, platform.maxBodyLength());
   },
 
   maxBodyLength(): number {
@@ -683,6 +948,7 @@ export const {
   getBranchPr,
   getBranchStatus,
   getBranchStatusCheck,
+  getIssue,
   getIssueList,
   getJsonFile,
   getPr,

@@ -1023,4 +1023,407 @@ describe('modules/platform/tangled/tangled-helper', () => {
       );
     });
   });
+
+  describe('createIssueRecord', () => {
+    it('throws when not authenticated', async () => {
+      await expect(
+        helper.createIssueRecord(repoDid, knotUrl, 'Dashboard', 'body'),
+      ).rejects.toThrow('Not authenticated');
+    });
+
+    it('creates an issue ticket without targetBranch and attests it', async () => {
+      await authenticate();
+      mockGet.mockResolvedValueOnce({ token: 'jwt-create' });
+      httpMocks.postJson.mockResolvedValueOnce({
+        body: {
+          uri: `at://${repoDid}/org.tangled.track.ticket/12`,
+          cid: 'bafyissue',
+        },
+      });
+      mockPost.mockResolvedValueOnce({});
+
+      const result = await helper.createIssueRecord(
+        repoDid,
+        knotUrl,
+        'Dependency Dashboard',
+        'Dashboard body',
+        ['dependencies'],
+      );
+
+      expect(result).toEqual({
+        uri: `at://${repoDid}/org.tangled.track.ticket/12`,
+        cid: 'bafyissue',
+        rkey: '12',
+      });
+      expect(httpMocks.postJson).toHaveBeenCalledWith(
+        `${knotUrl}/xrpc/com.atproto.repo.createRecord`,
+        expect.objectContaining({
+          body: expect.objectContaining({
+            repo: repoDid,
+            collection: 'org.tangled.track.ticket',
+            record: expect.objectContaining({
+              $type: 'org.tangled.track.ticket',
+              title: {
+                $type: 'org.tangled.markup.markdown#inline',
+                text: 'Dependency Dashboard',
+              },
+              body: {
+                $type: 'org.tangled.markup.markdown',
+                text: 'Dashboard body',
+              },
+              state: 'open',
+              tangledLabels: [
+                {
+                  $type: 'org.tangled.label.defs#labelToken',
+                  key: 'dependencies',
+                },
+              ],
+            }),
+          }),
+        }),
+      );
+      const sentRecord = httpMocks.postJson.mock.calls[0][1].body.record;
+      expect(sentRecord.targetBranch).toBeUndefined();
+      expect(mockPost).toHaveBeenCalledWith(
+        'com.atproto.repo.createRecord',
+        expect.objectContaining({
+          input: expect.objectContaining({
+            collection: 'org.tangled.graph.attestation',
+          }),
+        }),
+      );
+    });
+
+    it('omits body and tangledLabels when empty', async () => {
+      await authenticate();
+      mockGet.mockResolvedValueOnce({ token: 'jwt-create' });
+      httpMocks.postJson.mockResolvedValueOnce({
+        body: {
+          uri: `at://${repoDid}/org.tangled.track.ticket/13`,
+          cid: 'bafyempty',
+        },
+      });
+      mockPost.mockResolvedValueOnce({});
+
+      await helper.createIssueRecord(repoDid, knotUrl, 'Empty', '   ', []);
+
+      const sentRecord = httpMocks.postJson.mock.calls[0][1].body.record;
+      expect(sentRecord.body).toBeUndefined();
+      expect(sentRecord.tangledLabels).toBeUndefined();
+    });
+  });
+
+  describe('updateIssueRecord', () => {
+    it('updates title, body, state, and labels atomically', async () => {
+      await authenticate();
+      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
+        body: {
+          uri: `at://${repoDid}/org.tangled.track.ticket/12`,
+          cid: 'cid-1',
+          value: {
+            $type: 'org.tangled.track.ticket',
+            title: {
+              $type: 'org.tangled.markup.markdown#inline',
+              text: 'Old Title',
+            },
+            state: 'closed',
+            createdAt: '2025-01-01T00:00:00.000Z',
+          },
+        },
+      });
+      mockGet.mockResolvedValueOnce({ token: 'jwt-put' });
+      httpMocks.postJson.mockResolvedValueOnce({
+        body: {
+          uri: `at://${repoDid}/org.tangled.track.ticket/12`,
+          cid: 'cid-2',
+        },
+      });
+      mockPost.mockResolvedValueOnce({});
+
+      await helper.updateIssueRecord(repoDid, knotUrl, '12', {
+        title: 'Dependency Dashboard',
+        body: 'Updated body',
+        state: 'open',
+        labelKeys: ['renovate'],
+      });
+
+      expect(httpMocks.postJson).toHaveBeenCalledWith(
+        `${knotUrl}/xrpc/com.atproto.repo.putRecord`,
+        expect.objectContaining({
+          body: expect.objectContaining({
+            rkey: '12',
+            swapRecord: 'cid-1',
+            record: expect.objectContaining({
+              title: {
+                $type: 'org.tangled.markup.markdown#inline',
+                text: 'Dependency Dashboard',
+              },
+              body: {
+                $type: 'org.tangled.markup.markdown',
+                text: 'Updated body',
+              },
+              state: 'open',
+              tangledLabels: [
+                {
+                  $type: 'org.tangled.label.defs#labelToken',
+                  key: 'renovate',
+                },
+              ],
+            }),
+          }),
+        }),
+      );
+    });
+
+    it('retries once on InvalidSwap', async () => {
+      await authenticate();
+      httpMocks.getJsonUnchecked
+        .mockResolvedValueOnce({
+          body: {
+            uri: `at://${repoDid}/org.tangled.track.ticket/12`,
+            cid: 'cid-1',
+            value: { $type: 'org.tangled.track.ticket', state: 'open' },
+          },
+        })
+        .mockResolvedValueOnce({
+          body: {
+            uri: `at://${repoDid}/org.tangled.track.ticket/12`,
+            cid: 'cid-2',
+            value: { $type: 'org.tangled.track.ticket', state: 'open' },
+          },
+        });
+      mockGet
+        .mockResolvedValueOnce({ token: 'jwt-1' })
+        .mockResolvedValueOnce({ token: 'jwt-2' });
+      httpMocks.postJson
+        .mockRejectedValueOnce(invalidSwap())
+        .mockResolvedValueOnce({
+          body: {
+            uri: `at://${repoDid}/org.tangled.track.ticket/12`,
+            cid: 'cid-3',
+          },
+        });
+      mockPost.mockResolvedValueOnce({});
+
+      await helper.updateIssueRecord(repoDid, knotUrl, '12', {
+        state: 'closed',
+      });
+
+      expect(httpMocks.postJson).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe('listIssueRecords', () => {
+    it('paginates listIssues, filters out PRs, and maps states', async () => {
+      httpMocks.getJsonUnchecked
+        .mockResolvedValueOnce({
+          body: {
+            items: [
+              {
+                uri: `at://${repoDid}/org.tangled.track.ticket/10`,
+                cid: 'cid-10',
+                state: 'open',
+                value: {
+                  $type: 'org.tangled.track.ticket',
+                  title: { text: 'Dependency Dashboard' },
+                  body: { text: 'Body' },
+                  state: 'open',
+                  createdAt: '2025-01-02T00:00:00.000Z',
+                },
+              },
+              {
+                uri: `at://${repoDid}/org.tangled.track.ticket/9`,
+                cid: 'cid-9',
+                state: 'open',
+                value: {
+                  $type: 'org.tangled.track.ticket',
+                  title: { text: 'A PR' },
+                  targetBranch: 'main',
+                  state: 'open',
+                },
+              },
+              {
+                uri: `at://${repoDid}/org.tangled.track.ticket/8`,
+                value: null,
+              },
+            ],
+            cursor: 'next-page',
+          },
+        })
+        .mockResolvedValueOnce({
+          body: {
+            items: [
+              {
+                uri: `at://${repoDid}/org.tangled.track.ticket/7`,
+                state: 'closed',
+                value: {
+                  $type: 'org.tangled.track.ticket',
+                  title: { text: 'Closed Issue' },
+                  state: 'closed',
+                },
+              },
+              {
+                uri: `at://${repoDid}/org.tangled.track.ticket/6`,
+                cid: 'cid-6',
+                value: {
+                  $type: 'org.tangled.track.ticket',
+                  title: { text: 'Completed Issue' },
+                  state: 'completed',
+                },
+              },
+            ],
+          },
+        });
+
+      const issues = await helper.listIssueRecords(repoDid, appview);
+
+      expect(issues).toHaveLength(3);
+      expect(issues[0]).toMatchObject({
+        rkey: '10',
+        cid: 'cid-10',
+        status: 'open',
+      });
+      expect(issues[1]).toMatchObject({
+        rkey: '7',
+        cid: '',
+        status: 'closed',
+      });
+      expect(issues[2]).toMatchObject({
+        rkey: '6',
+        cid: 'cid-6',
+        status: 'closed',
+      });
+      expect(httpMocks.getJsonUnchecked).toHaveBeenCalledTimes(2);
+      expect(httpMocks.getJsonUnchecked).toHaveBeenNthCalledWith(
+        1,
+        expect.stringContaining('org.tangled.repo.listIssues'),
+      );
+      expect(httpMocks.getJsonUnchecked).toHaveBeenNthCalledWith(
+        2,
+        expect.stringContaining('cursor=next-page'),
+      );
+    });
+  });
+
+  describe('getIssueRecord', () => {
+    it('reads an issue record directly from the knot', async () => {
+      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
+        body: {
+          uri: `at://${repoDid}/org.tangled.track.ticket/10`,
+          cid: 'cid-10',
+          value: {
+            $type: 'org.tangled.track.ticket',
+            title: { text: 'Dependency Dashboard' },
+            body: { text: 'Latest body' },
+            state: 'open',
+          },
+        },
+      });
+
+      const issue = await helper.getIssueRecord(repoDid, knotUrl, '10');
+
+      expect(issue).toMatchObject({
+        uri: `at://${repoDid}/org.tangled.track.ticket/10`,
+        cid: 'cid-10',
+        rkey: '10',
+        status: 'open',
+      });
+    });
+
+    it('defaults cid to empty string and maps closed state', async () => {
+      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
+        body: {
+          uri: `at://${repoDid}/org.tangled.track.ticket/11`,
+          value: {
+            $type: 'org.tangled.track.ticket',
+            title: { text: 'Closed' },
+            state: 'closed',
+          },
+        },
+      });
+
+      const issue = await helper.getIssueRecord(repoDid, knotUrl, '11');
+
+      expect(issue).toMatchObject({
+        rkey: '11',
+        cid: '',
+        status: 'closed',
+      });
+    });
+
+    it('returns null when the record is a pull request or missing', async () => {
+      httpMocks.getJsonUnchecked
+        .mockResolvedValueOnce({
+          body: {
+            uri: `at://${repoDid}/org.tangled.track.ticket/12`,
+            cid: 'cid-12',
+            value: {
+              $type: 'org.tangled.track.ticket',
+              targetBranch: 'main',
+              state: 'open',
+            },
+          },
+        })
+        .mockResolvedValueOnce({
+          body: {
+            uri: `at://${repoDid}/org.tangled.track.ticket/13`,
+            value: null,
+          },
+        });
+
+      await expect(
+        helper.getIssueRecord(repoDid, knotUrl, '12'),
+      ).resolves.toBeNull();
+      await expect(
+        helper.getIssueRecord(repoDid, knotUrl, '13'),
+      ).resolves.toBeNull();
+    });
+
+    it('returns null when knot lookup fails', async () => {
+      httpMocks.getJsonUnchecked.mockRejectedValueOnce(new Error('404'));
+
+      await expect(
+        helper.getIssueRecord(repoDid, knotUrl, '999'),
+      ).resolves.toBeNull();
+    });
+  });
+
+  describe('resolveLabelKeys', () => {
+    it('returns empty array without querying when labelNames is empty', async () => {
+      const keys = await helper.resolveLabelKeys(appview, repoDid, []);
+
+      expect(keys).toEqual([]);
+      expect(httpMocks.getJsonUnchecked).not.toHaveBeenCalled();
+    });
+
+    it('resolves existing definitions, deduplicates, and skips unknown labels', async () => {
+      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
+        body: {
+          items: [
+            {
+              uri: `at://${repoDid}/org.tangled.label.definition/deps`,
+              value: { name: 'dependencies' },
+            },
+            {
+              uri: `at://${repoDid}/org.tangled.label.definition/deps-dup`,
+              value: { name: 'dependencies' },
+            },
+            {
+              uri: `at://${repoDid}/org.tangled.label.definition/renovate`,
+              value: { name: 'renovate' },
+            },
+          ],
+        },
+      });
+
+      const keys = await helper.resolveLabelKeys(appview, repoDid, [
+        'dependencies',
+        'missing-label',
+        'dependencies',
+        'renovate',
+      ]);
+
+      expect(keys).toEqual(['deps', 'renovate']);
+    });
+  });
 });

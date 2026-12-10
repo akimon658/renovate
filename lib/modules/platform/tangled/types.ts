@@ -56,6 +56,28 @@ export interface TangledPull {
 export type TangledPullStatus = 'open' | 'closed' | 'merged';
 
 /**
+ * Represents a Tangled issue (a ticket without `targetBranch`).
+ */
+export interface TangledIssue {
+  uri: string;
+  cid: string;
+  /** Ticket record key: the issue number shown on tangled.org (e.g. "92"). */
+  rkey: string;
+  record: TangledTicket;
+  status: TangledIssueStatus;
+}
+
+export type TangledIssueStatus = 'open' | 'closed';
+
+/**
+ * A label token stored in `org.tangled.track.ticket.tangledLabels`.
+ */
+export interface TangledLabelToken {
+  $type: 'org.tangled.label.defs#labelToken';
+  key: string;
+}
+
+/**
  * A label currently applied to a pull request.
  *
  * `key` is the AT-URI of the `org.tangled.label.definition` record,

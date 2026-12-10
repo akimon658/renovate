@@ -39,15 +39,15 @@ export RENOVATE_REPOSITORIES='["owner-handle.bsky.social/repo-name"]'
 
 ## Current Limitations
 
-| Feature                                   | Status                                                  |
-| ----------------------------------------- | ------------------------------------------------------- |
-| Create / update / close / merge PRs       | Supported                                               |
-| Read files (`getRawFile` / `getJsonFile`) | Supported                                               |
-| Repository autodiscovery (`getRepos`)     | Not supported — list repos explicitly in `repositories` |
-| Issues                                    | Not supported (no-op)                                   |
-| Branch status checks                      | Not supported (always returns `green`)                  |
-| Reviewers / assignees                     | Not supported (no-op)                                   |
-| Labels                                    | Supported (read/remove, e.g. the rebase label)          |
+| Feature                                   | Status                                                   |
+| ----------------------------------------- | -------------------------------------------------------- |
+| Create / update / close / merge PRs       | Supported                                                |
+| Read files (`getRawFile` / `getJsonFile`) | Supported                                                |
+| Repository autodiscovery (`getRepos`)     | Not supported — list repos explicitly in `repositories`  |
+| Issues / Dependency Dashboard             | Supported                                                |
+| Branch status checks                      | Not supported (always returns `green`)                   |
+| Reviewers / assignees                     | Not supported (no-op)                                    |
+| Labels                                    | Supported (read/remove on PRs, apply existing on issues) |
 
 ---
 
