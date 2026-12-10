@@ -1,8 +1,17 @@
 import { partial } from '../../../../test/util.ts';
 import { getPrBodyStruct } from '../pr-body.ts';
-import type { TangledIssue, TangledPull } from './types.ts';
+import type {
+  TangledIssue,
+  TangledPipeline,
+  TangledPull,
+  TangledWorkflowRun,
+} from './types.ts';
 import {
+  computeBranchStatus,
   extractLabelKeys,
+  findWorkflowStatus,
+  getLatestWorkflowRuns,
+  mapWorkflowStatus,
   rkeyFromUri,
   ticketNumberToPrNumber,
   tidToNumber,
@@ -297,6 +306,203 @@ describe('modules/platform/tangled/utils', () => {
 
       expect(issue).not.toBeNull();
       expect(issue!.body).toBe('');
+    });
+  });
+
+  describe('mapWorkflowStatus', () => {
+    it.each`
+      status         | expected
+      ${'success'}   | ${'green'}
+      ${'pending'}   | ${'yellow'}
+      ${'running'}   | ${'yellow'}
+      ${'blocked'}   | ${'yellow'}
+      ${'failed'}    | ${'red'}
+      ${'timeout'}   | ${'red'}
+      ${'cancelled'} | ${'red'}
+      ${'unknown'}   | ${'yellow'}
+    `('maps $status to $expected', ({ status, expected }) => {
+      expect(mapWorkflowStatus(status)).toBe(expected);
+    });
+  });
+
+  describe('pipeline status helpers', () => {
+    function mockWorkflow(
+      id: string,
+      status: TangledWorkflowRun['status'],
+      name?: string,
+    ): TangledWorkflowRun {
+      return partial<TangledWorkflowRun>({
+        id,
+        status,
+        ...(name === undefined ? {} : { name }),
+      });
+    }
+
+    function mockPipeline(
+      id: string,
+      workflows: TangledWorkflowRun[],
+      createdAt?: string,
+    ): TangledPipeline {
+      return partial<TangledPipeline>({
+        id,
+        workflows,
+        ...(createdAt === undefined ? {} : { createdAt }),
+      });
+    }
+
+    describe('getLatestWorkflowRuns', () => {
+      it('selects the latest run per workflow across timezones and merges distinct workflows', () => {
+        const pipelines = [
+          // 10:05 UTC (expressed as 12:05+02:00) — newer than 10:00Z
+          mockPipeline(
+            '3n4c000000002',
+            [
+              mockWorkflow('test.yml', 'success', 'Tests'),
+              mockWorkflow('pr.yml', 'running', 'PR Check'),
+            ],
+            '2026-12-10T12:05:00+02:00',
+          ),
+          // 10:00 UTC — older
+          mockPipeline(
+            '3n4c000000001',
+            [
+              mockWorkflow('test.yml', 'failed', 'Tests'),
+              mockWorkflow('lint.yml', 'success', 'Lint'),
+            ],
+            '2026-12-10T10:00:00Z',
+          ),
+        ];
+
+        const latest = getLatestWorkflowRuns(pipelines);
+
+        expect(latest).toEqual([
+          mockWorkflow('test.yml', 'success', 'Tests'),
+          mockWorkflow('lint.yml', 'success', 'Lint'),
+          mockWorkflow('pr.yml', 'running', 'PR Check'),
+        ]);
+      });
+
+      it('falls back to pipeline id ordering when createdAt is equal, missing, or invalid', () => {
+        const pipelines = [
+          mockPipeline(
+            '3n4c000000003',
+            [mockWorkflow('a.yml', 'success')],
+            'not-a-date',
+          ),
+          mockPipeline(
+            '3n4c000000001',
+            [mockWorkflow('a.yml', 'failed')],
+            '2026-12-10T10:00:00Z',
+          ),
+          mockPipeline('3n4c000000002', [mockWorkflow('a.yml', 'running')]),
+        ];
+
+        const latest = getLatestWorkflowRuns(pipelines);
+
+        expect(latest).toEqual([mockWorkflow('a.yml', 'success')]);
+      });
+
+      it('uses pipeline id as tie-breaker when createdAt timestamps are equal', () => {
+        const pipelines = [
+          mockPipeline(
+            '3n4c000000002',
+            [mockWorkflow('a.yml', 'success')],
+            '2026-12-10T10:00:00Z',
+          ),
+          mockPipeline(
+            '3n4c000000001',
+            [mockWorkflow('a.yml', 'failed')],
+            '2026-12-10T10:00:00Z',
+          ),
+        ];
+
+        const latest = getLatestWorkflowRuns(pipelines);
+
+        expect(latest).toEqual([mockWorkflow('a.yml', 'success')]);
+      });
+    });
+
+    describe('computeBranchStatus', () => {
+      it('returns yellow when there are no pipelines or workflows', () => {
+        expect(computeBranchStatus([])).toBe('yellow');
+        expect(computeBranchStatus([mockPipeline('p1', [])])).toBe('yellow');
+      });
+
+      it('returns green when all latest workflows succeeded', () => {
+        const pipelines = [
+          mockPipeline(
+            'p1',
+            [
+              mockWorkflow('lint.yml', 'success'),
+              mockWorkflow('test.yml', 'failed'),
+            ],
+            '2026-12-10T10:00:00Z',
+          ),
+          mockPipeline(
+            'p2',
+            [mockWorkflow('test.yml', 'success')],
+            '2026-12-10T10:05:00Z',
+          ),
+        ];
+
+        expect(computeBranchStatus(pipelines)).toBe('green');
+      });
+
+      it('returns yellow when some workflows are pending/running/blocked and none failed', () => {
+        const pipelines = [
+          mockPipeline('p1', [
+            mockWorkflow('lint.yml', 'success'),
+            mockWorkflow('test.yml', 'running'),
+          ]),
+        ];
+
+        expect(computeBranchStatus(pipelines)).toBe('yellow');
+      });
+
+      it.each`
+        status
+        ${'failed'}
+        ${'timeout'}
+        ${'cancelled'}
+      `(
+        'returns red when any latest workflow is $status',
+        ({ status }: { status: TangledWorkflowRun['status'] }) => {
+          const pipelines = [
+            mockPipeline('p1', [
+              mockWorkflow('lint.yml', 'running'),
+              mockWorkflow('test.yml', status),
+              mockWorkflow('fmt.yml', 'success'),
+            ]),
+          ];
+
+          expect(computeBranchStatus(pipelines)).toBe('red');
+        },
+      );
+    });
+
+    describe('findWorkflowStatus', () => {
+      it('matches by workflow name or id and returns the latest status', () => {
+        const pipelines = [
+          mockPipeline(
+            'p1',
+            [mockWorkflow('test.yml', 'failed', 'Run Tests')],
+            '2026-12-10T10:00:00Z',
+          ),
+          mockPipeline(
+            'p2',
+            [
+              mockWorkflow('test.yml', 'success', 'Run Tests'),
+              mockWorkflow('lint.yml', 'cancelled'),
+            ],
+            '2026-12-10T10:05:00Z',
+          ),
+        ];
+
+        expect(findWorkflowStatus(pipelines, 'Run Tests')).toBe('green');
+        expect(findWorkflowStatus(pipelines, 'test.yml')).toBe('green');
+        expect(findWorkflowStatus(pipelines, 'lint.yml')).toBe('red');
+        expect(findWorkflowStatus(pipelines, 'missing')).toBeNull();
+      });
     });
   });
 });

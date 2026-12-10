@@ -35,7 +35,7 @@ import {
   PasswordSession,
   type PasswordSessionData,
 } from '@atcute/password-session';
-import { partial } from '../../../../test/util.ts';
+import { fakeSha, partial } from '../../../../test/util.ts';
 import * as helper from './tangled-helper.ts';
 
 function invalidSwap(): Error {
@@ -987,6 +987,31 @@ describe('modules/platform/tangled/tangled-helper', () => {
       });
     });
 
+    it('includes spindleDid when configured on the manifest', async () => {
+      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
+        body: {
+          uri: `at://${repoDid}/org.tangled.repo.manifest/self`,
+          knot: 'knot.example.com',
+          value: {
+            declaration: { name: 'my-repo' },
+            spindle: 'did:web:spindle.tangled.network',
+          },
+          defaultBranch: 'main',
+        },
+      });
+
+      await expect(
+        helper.resolveRepoRef('did:plc:owner', 'my-repo', appview),
+      ).resolves.toEqual({
+        knot: 'knot.example.com',
+        knotUrl: 'https://knot.example.com',
+        repoDid,
+        name: 'my-repo',
+        defaultBranch: 'main',
+        spindleDid: 'did:web:spindle.tangled.network',
+      });
+    });
+
     it('throws when the repo cannot be found', async () => {
       httpMocks.getJsonUnchecked.mockRejectedValueOnce(new Error('nope'));
 
@@ -1012,6 +1037,28 @@ describe('modules/platform/tangled/tangled-helper', () => {
 
       await expect(helper.resolvePdsEndpoint('did:plc:owner')).resolves.toBe(
         'https://pds.example.com',
+      );
+    });
+
+    it('matches #atproto_pds service id suffix when type differs', async () => {
+      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
+        body: {
+          service: [
+            {
+              type: 'OtherService',
+              serviceEndpoint: 'https://other.example.com',
+            },
+            {
+              id: 'did:plc:owner#atproto_pds',
+              type: 'CustomPds',
+              serviceEndpoint: 'https://custom-pds.example.com',
+            },
+          ],
+        },
+      });
+
+      await expect(helper.resolvePdsEndpoint('did:plc:owner')).resolves.toBe(
+        'https://custom-pds.example.com',
       );
     });
 
@@ -1434,6 +1481,166 @@ describe('modules/platform/tangled/tangled-helper', () => {
       ]);
 
       expect(keys).toEqual(['deps', 'renovate']);
+    });
+  });
+
+  describe('resolveSpindleEndpoint', () => {
+    it('resolves a did:web spindle with TangledSpindle service type', async () => {
+      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
+        body: {
+          service: [
+            {
+              id: '#tangled_spindle',
+              type: 'TangledSpindle',
+              serviceEndpoint: 'https://spindle.tangled.network',
+            },
+          ],
+        },
+      });
+
+      const endpoint = await helper.resolveSpindleEndpoint(
+        'did:web:spindle.tangled.network',
+      );
+
+      expect(endpoint).toBe('https://spindle.tangled.network');
+      expect(httpMocks.getJsonUnchecked).toHaveBeenCalledWith(
+        'https://spindle.tangled.network/.well-known/did.json',
+      );
+    });
+
+    it('matches #tangled_spindle service id suffix and supports did:web paths', async () => {
+      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
+        body: {
+          service: [
+            {
+              id: 'did:web:ci.example.com:spindle#tangled_spindle',
+              type: 'CustomSpindle',
+              serviceEndpoint: 'https://ci.example.com/spindle',
+            },
+          ],
+        },
+      });
+
+      const endpoint = await helper.resolveSpindleEndpoint(
+        'did:web:ci.example.com:spindle',
+      );
+
+      expect(endpoint).toBe('https://ci.example.com/spindle');
+      expect(httpMocks.getJsonUnchecked).toHaveBeenCalledWith(
+        'https://ci.example.com/spindle/did.json',
+      );
+    });
+
+    it('resolves a did:plc spindle through the PLC directory', async () => {
+      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
+        body: {
+          service: [
+            {
+              id: '#tangled_spindle',
+              type: 'TangledSpindle',
+              serviceEndpoint: 'https://plc-spindle.example.com',
+            },
+          ],
+        },
+      });
+
+      const endpoint = await helper.resolveSpindleEndpoint('did:plc:spindle1');
+
+      expect(endpoint).toBe('https://plc-spindle.example.com');
+      expect(httpMocks.getJsonUnchecked).toHaveBeenCalledWith(
+        'https://plc.directory/did:plc:spindle1',
+      );
+    });
+
+    it('returns null when DID is unsupported, missing spindle service, or fetch fails', async () => {
+      await expect(
+        helper.resolveSpindleEndpoint('did:key:unsupported'),
+      ).resolves.toBeNull();
+
+      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
+        body: {
+          service: [
+            {
+              id: '#other',
+              type: 'OtherService',
+              serviceEndpoint: 'https://other.example.com',
+            },
+          ],
+        },
+      });
+      await expect(
+        helper.resolveSpindleEndpoint('did:web:spindle.tangled.network'),
+      ).resolves.toBeNull();
+
+      httpMocks.getJsonUnchecked.mockRejectedValueOnce(new Error('timeout'));
+      await expect(
+        helper.resolveSpindleEndpoint('did:web:spindle.tangled.network'),
+      ).resolves.toBeNull();
+    });
+  });
+
+  describe('queryPipelines', () => {
+    const spindleUrl = 'https://spindle.tangled.network';
+    const commit = fakeSha('tangled-pipeline-commit');
+
+    it('queries org.tangled.ci.queryPipelines with pagination', async () => {
+      httpMocks.getJsonUnchecked
+        .mockResolvedValueOnce({
+          body: {
+            pipelines: [{ id: 'p2', commit, repo: repoDid, workflows: [] }],
+            cursor: 'next-page',
+          },
+        })
+        .mockResolvedValueOnce({
+          body: {
+            pipelines: [{ id: 'p1', commit, repo: repoDid, workflows: [] }],
+          },
+        });
+
+      const pipelines = await helper.queryPipelines(
+        spindleUrl,
+        repoDid,
+        commit,
+      );
+
+      expect(pipelines).toHaveLength(2);
+      expect(pipelines.map((p) => p.id)).toEqual(['p2', 'p1']);
+      expect(httpMocks.getJsonUnchecked).toHaveBeenNthCalledWith(
+        1,
+        expect.stringContaining(
+          `${spindleUrl}/xrpc/org.tangled.ci.queryPipelines?`,
+        ),
+      );
+      expect(httpMocks.getJsonUnchecked).toHaveBeenNthCalledWith(
+        1,
+        expect.stringContaining(`commits=${commit}`),
+      );
+      expect(httpMocks.getJsonUnchecked).toHaveBeenNthCalledWith(
+        2,
+        expect.stringContaining('cursor=next-page'),
+      );
+    });
+
+    it('returns empty array when spindle responds with 404 RepoNotFound', async () => {
+      const notFoundErr = Object.assign(new Error('Not Found'), {
+        response: { statusCode: 404, body: { error: 'RepoNotFound' } },
+      });
+      httpMocks.getJsonUnchecked.mockRejectedValueOnce(notFoundErr);
+
+      await expect(
+        helper.queryPipelines(spindleUrl, repoDid, commit),
+      ).resolves.toEqual([]);
+    });
+
+    it('rethrows non-404 errors from spindle', async () => {
+      const serverErr = Object.assign(new Error('Internal Server Error'), {
+        response: { statusCode: 500 },
+      });
+      httpMocks.getJsonUnchecked.mockRejectedValueOnce(serverErr);
+
+      await expect(
+        helper.queryPipelines(spindleUrl, repoDid, commit),
+      ).rejects.toThrow('Internal Server Error');
     });
   });
 });

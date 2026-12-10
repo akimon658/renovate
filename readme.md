@@ -40,15 +40,15 @@ export RENOVATE_REPOSITORIES='["owner-handle.bsky.social/repo-name"]'
 
 ## Current Limitations
 
-| Feature                                   | Status                                                                 |
-| ----------------------------------------- | ---------------------------------------------------------------------- |
-| Create / update / close / merge PRs       | Supported                                                              |
-| Read files (`getRawFile` / `getJsonFile`) | Supported                                                              |
-| Repository autodiscovery (`getRepos`)     | Not supported — list repos explicitly in `repositories`                |
-| Issues / Dependency Dashboard             | Supported (read-only — Tangled Web UI disables interactive checkboxes) |
-| Branch status checks                      | Not supported (always returns `green`)                                 |
-| Reviewers / assignees                     | Not supported (no-op)                                                  |
-| Labels                                    | Supported (read/remove on PRs, apply existing on issues)               |
+| Feature                                   | Status                                                                                       |
+| ----------------------------------------- | -------------------------------------------------------------------------------------------- |
+| Create / update / close / merge PRs       | Supported                                                                                    |
+| Read files (`getRawFile` / `getJsonFile`) | Supported                                                                                    |
+| Repository autodiscovery (`getRepos`)     | Not supported — list repos explicitly in `repositories`                                      |
+| Issues / Dependency Dashboard             | Supported (read-only — Tangled Web UI disables interactive checkboxes)                       |
+| Branch status checks                      | Supported (read-only via Spindle CI — setting external statuses is not supported by Tangled) |
+| Reviewers / assignees                     | Not supported (no-op)                                                                        |
+| Labels                                    | Supported (read/remove on PRs, apply existing on issues)                                     |
 
 ---
 
