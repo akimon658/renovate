@@ -1,9 +1,18 @@
 import { isPlainObject, isString } from '@sindresorhus/is';
+import { DateTime } from 'luxon';
+import { logger } from '../../../logger/index.ts';
+import type { BranchStatus } from '../../../types/index.ts';
+import { coerceArray } from '../../../util/array.ts';
 import { regEx } from '../../../util/regex.ts';
 import type { LongCommitSha } from '../../../util/schema-utils/git.ts';
 import { getPrBodyStruct } from '../pr-body.ts';
 import type { Issue, Pr } from '../types.ts';
-import type { TangledIssue, TangledPull } from './types.ts';
+import type {
+  TangledIssue,
+  TangledPipeline,
+  TangledPull,
+  TangledWorkflowRun,
+} from './types.ts';
 
 /**
  * Base-32 sortable charset used by AT Protocol TIDs.
@@ -185,4 +194,104 @@ export function toRenovateIssue(issue: TangledIssue): Issue | null {
     state: issue.status === 'open' ? 'open' : 'closed',
     createdAt: record.createdAt,
   };
+}
+
+const workflowStatusMapping: Record<string, BranchStatus> = {
+  success: 'green',
+  pending: 'yellow',
+  running: 'yellow',
+  blocked: 'yellow',
+  failed: 'red',
+  timeout: 'red',
+  cancelled: 'red',
+};
+
+/**
+ * Map a Tangled Spindle workflow status to a Renovate BranchStatus.
+ */
+export function mapWorkflowStatus(status: string): BranchStatus {
+  const mapped = workflowStatusMapping[status];
+  if (!mapped) {
+    logger.warn(
+      { status },
+      'Could not map Tangled workflow status to Renovate status',
+    );
+    return 'yellow';
+  }
+  return mapped;
+}
+
+function parseCreatedAtMillis(createdAt: string | undefined): number | null {
+  if (!createdAt) {
+    return null;
+  }
+  const dt = DateTime.fromISO(createdAt, { zone: 'utc' });
+  return dt.isValid ? dt.toMillis() : null;
+}
+
+function comparePipelines(a: TangledPipeline, b: TangledPipeline): number {
+  const millisA = parseCreatedAtMillis(a.createdAt);
+  const millisB = parseCreatedAtMillis(b.createdAt);
+  if (millisA !== null && millisB !== null && millisA !== millisB) {
+    return millisA - millisB;
+  }
+  return a.id.localeCompare(b.id);
+}
+
+/**
+ * Collect the latest run for each workflow ID across all pipelines for a commit.
+ */
+export function getLatestWorkflowRuns(
+  pipelines: TangledPipeline[],
+): TangledWorkflowRun[] {
+  const sorted = [...pipelines].sort(comparePipelines);
+  const latestById = new Map<string, TangledWorkflowRun>();
+  for (const pipeline of sorted) {
+    for (const workflow of coerceArray(pipeline.workflows)) {
+      latestById.set(workflow.id, workflow);
+    }
+  }
+  return [...latestById.values()];
+}
+
+/**
+ * Compute the combined Renovate BranchStatus from a commit's CI pipelines.
+ */
+export function computeBranchStatus(
+  pipelines: TangledPipeline[],
+): BranchStatus {
+  const workflows = getLatestWorkflowRuns(pipelines);
+  if (workflows.length === 0) {
+    return 'yellow';
+  }
+
+  let hasPending = false;
+  for (const workflow of workflows) {
+    const status = mapWorkflowStatus(workflow.status);
+    if (status === 'red') {
+      return 'red';
+    }
+    if (status === 'yellow') {
+      hasPending = true;
+    }
+  }
+
+  return hasPending ? 'yellow' : 'green';
+}
+
+/**
+ * Find the latest Renovate BranchStatus for a specific workflow name or ID.
+ */
+export function findWorkflowStatus(
+  pipelines: TangledPipeline[],
+  context: string,
+): BranchStatus | null {
+  const workflows = getLatestWorkflowRuns(pipelines);
+  const match = workflows.find(
+    (workflow) => workflow.name === context || workflow.id === context,
+  );
+  if (!match) {
+    return null;
+  }
+  return mapWorkflowStatus(match.status);
 }

@@ -9,6 +9,7 @@ import { isObject } from '@sindresorhus/is';
 import { DateTime } from 'luxon';
 import { logger } from '../../../logger/index.ts';
 import { coerceArray } from '../../../util/array.ts';
+import { isNotFound } from '../../../util/http/status.ts';
 import { TangledHttp } from '../../../util/http/tangled.ts';
 import { regEx } from '../../../util/regex.ts';
 import {
@@ -22,6 +23,7 @@ import type {
   TangledIssueStatus,
   TangledLabel,
   TangledLabelToken,
+  TangledPipeline,
   TangledPull,
   TangledPullStatus,
   TangledRepoRef,
@@ -1183,9 +1185,9 @@ interface DidDocument {
 }
 
 /**
- * Resolve the PDS endpoint for a DID using its DID document.
+ * Fetch the DID document for a `did:plc:` or `did:web:` identifier.
  */
-export async function resolvePdsEndpoint(did: string): Promise<string> {
+async function resolveDidDocument(did: string): Promise<DidDocument | null> {
   let url: string;
   if (did.startsWith('did:plc:')) {
     url = `https://plc.directory/${did}`;
@@ -1200,22 +1202,87 @@ export async function resolvePdsEndpoint(did: string): Promise<string> {
       ? `https://${host}/${path}/did.json`
       : `https://${host}/.well-known/did.json`;
   } else {
-    return DEFAULT_SERVICE;
+    return null;
   }
 
   try {
     const res = await tangledHttp.getJsonUnchecked<DidDocument>(url);
-    const pds = res.body.service?.find((svc) => {
-      if (svc.type === 'AtprotoPersonalDataServer') {
-        return true;
-      }
-      return svc.id?.endsWith('#atproto_pds') ?? false;
-    });
-    return pds?.serviceEndpoint ?? DEFAULT_SERVICE;
+    return res.body;
   } catch (err) {
-    logger.debug({ err, did }, 'Failed to resolve PDS endpoint for DID');
-    return DEFAULT_SERVICE;
+    logger.debug({ err, did }, 'Failed to resolve DID document');
+    return null;
   }
+}
+
+/**
+ * Resolve the PDS endpoint for a DID using its DID document.
+ */
+export async function resolvePdsEndpoint(did: string): Promise<string> {
+  const doc = await resolveDidDocument(did);
+  const pds = doc?.service?.find((svc) => {
+    if (svc.type === 'AtprotoPersonalDataServer') {
+      return true;
+    }
+    return svc.id?.endsWith('#atproto_pds') ?? false;
+  });
+  return pds?.serviceEndpoint ?? DEFAULT_SERVICE;
+}
+
+/**
+ * Resolve the Spindle service endpoint URL for a Spindle DID using its DID document.
+ */
+export async function resolveSpindleEndpoint(
+  spindleDid: string,
+): Promise<string | null> {
+  const doc = await resolveDidDocument(spindleDid);
+  const spindle = doc?.service?.find((svc) => {
+    if (svc.type === 'TangledSpindle') {
+      return true;
+    }
+    return svc.id?.endsWith('#tangled_spindle') ?? false;
+  });
+  return spindle?.serviceEndpoint ?? null;
+}
+
+/**
+ * Query CI pipelines for a repository commit from its configured Spindle.
+ */
+export async function queryPipelines(
+  spindleUrl: string,
+  repoDid: string,
+  commit: string,
+): Promise<TangledPipeline[]> {
+  const pipelines: TangledPipeline[] = [];
+  let cursor: string | undefined;
+
+  try {
+    do {
+      const query = getQueryString({
+        repo: repoDid,
+        commits: [commit],
+        limit: 250,
+        ...(cursor ? { cursor } : {}),
+      });
+      const url = `${ensureTrailingSlash(spindleUrl)}xrpc/org.tangled.ci.queryPipelines?${query}`;
+      const res = await tangledHttp.getJsonUnchecked<{
+        pipelines?: TangledPipeline[];
+        cursor?: string;
+      }>(url);
+      pipelines.push(...coerceArray(res.body?.pipelines));
+      cursor = res.body?.cursor;
+    } while (cursor);
+  } catch (err) {
+    if (isNotFound(err)) {
+      logger.debug(
+        { err, repoDid, commit },
+        'Spindle reported repository not found when querying pipelines',
+      );
+      return [];
+    }
+    throw err;
+  }
+
+  return pipelines;
 }
 
 /**
@@ -1245,14 +1312,14 @@ export async function resolveRepoRef(
   let body: {
     uri: string;
     knot?: string;
-    value?: { declaration?: { name?: string } };
+    value?: { declaration?: { name?: string }; spindle?: string };
     defaultBranch?: string;
   };
   try {
     const res = await tangledHttp.getJsonUnchecked<{
       uri: string;
       knot?: string;
-      value?: { declaration?: { name?: string } };
+      value?: { declaration?: { name?: string }; spindle?: string };
       defaultBranch?: string;
     }>(url);
     body = res.body;
@@ -1291,12 +1358,15 @@ export async function resolveRepoRef(
     );
   }
 
+  const spindleDid = body.value?.spindle;
+
   return {
     knot,
     knotUrl,
     repoDid,
     name: body.value?.declaration?.name ?? repoName,
     defaultBranch: body.defaultBranch,
+    ...(spindleDid ? { spindleDid } : {}),
   };
 }
 

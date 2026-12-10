@@ -1,5 +1,6 @@
 import { DateTime } from 'luxon';
 import { GlobalConfig } from '../../../config/global.ts';
+import { REPOSITORY_CHANGED } from '../../../constants/error-messages.ts';
 import { logger } from '../../../logger/index.ts';
 import type { BranchStatus } from '../../../types/index.ts';
 import { coerceArray } from '../../../util/array.ts';
@@ -30,9 +31,16 @@ import { repoFingerprint } from '../util.ts';
 import { smartTruncate } from '../utils/pr-body.ts';
 import { readOnlyIssueBody } from '../utils/read-only-issue-body.ts';
 import * as helper from './tangled-helper.ts';
-import type { TangledLabel, TangledPull, TangledRepoConfig } from './types.ts';
+import type {
+  TangledLabel,
+  TangledPipeline,
+  TangledPull,
+  TangledRepoConfig,
+} from './types.ts';
 import {
+  computeBranchStatus,
   extractLabelKeys,
+  findWorkflowStatus,
   ticketNumberToPrNumber,
   ticketText,
   toRenovateIssue,
@@ -59,6 +67,8 @@ const prNumberToRkey = new Map<number, string>();
 const prNumberToLabels = new Map<number, TangledLabel[]>();
 // Map from derived issue number → rkey (ticket number) for record operations
 const issueNumberToRkey = new Map<number, string>();
+// Map from commit SHA → CI pipelines returned by the repository's Spindle
+const commitToPipelines = new Map<string, TangledPipeline[]>();
 
 export function resetPlatform(): void {
   defaults.appview = 'https://api.tangled.org/';
@@ -72,7 +82,44 @@ export function resetPlatform(): void {
   prNumberToRkey.clear();
   prNumberToLabels.clear();
   issueNumberToRkey.clear();
+  commitToPipelines.clear();
   helper.resetHelper();
+}
+
+async function resolveSpindleUrl(): Promise<string | null> {
+  if (!config.spindleDid) {
+    return null;
+  }
+  if (config.spindleUrl !== undefined) {
+    return config.spindleUrl;
+  }
+  const url = await helper.resolveSpindleEndpoint(config.spindleDid);
+  if (!url) {
+    logger.warn(
+      { spindleDid: config.spindleDid },
+      'Could not resolve Tangled spindle endpoint',
+    );
+  }
+  config.spindleUrl = url;
+  return url;
+}
+
+async function getCommitPipelines(commit: string): Promise<TangledPipeline[]> {
+  const cached = commitToPipelines.get(commit);
+  if (cached) {
+    return cached;
+  }
+  const spindleUrl = await resolveSpindleUrl();
+  if (!spindleUrl) {
+    return [];
+  }
+  const pipelines = await helper.queryPipelines(
+    spindleUrl,
+    config.repoDid,
+    commit,
+  );
+  commitToPipelines.set(commit, pipelines);
+  return pipelines;
 }
 
 function resolveIssueRkey(number: number): string {
@@ -277,6 +324,7 @@ const platform: Platform = {
     prNumberToRkey.clear();
     prNumberToLabels.clear();
     issueNumberToRkey.clear();
+    commitToPipelines.clear();
 
     // Parse repository identifier: "handle/repo-name"
     const parts = repository.split('/');
@@ -300,6 +348,7 @@ const platform: Platform = {
     );
     config.knotHost = repoRef.knot;
     config.knotUrl = repoRef.knotUrl;
+    config.spindleDid = repoRef.spindleDid;
 
     // The index API only accepts a repo DID, so we cannot continue without one
     if (!repoRef.repoDid) {
@@ -324,6 +373,7 @@ const platform: Platform = {
         ownerDid,
         repoDid: config.repoDid,
         knotHost: config.knotHost,
+        spindleDid: config.spindleDid,
         defaultBranch: config.defaultBranch,
       },
       'Tangled repo initialized',
@@ -614,21 +664,46 @@ const platform: Platform = {
     }
   },
 
-  getBranchStatus(
-    _branchName: string,
+  async getBranchStatus(
+    branchName: string,
     _internalChecksAsSuccess: boolean,
   ): Promise<BranchStatus> {
-    return Promise.resolve('green');
+    logger.debug(`getBranchStatus(${branchName})`);
+    const commit = git.getBranchCommit(branchName);
+    if (!commit) {
+      logger.debug(
+        'Branch commit not found - assuming branch has been deleted',
+      );
+      throw new Error(REPOSITORY_CHANGED);
+    }
+
+    const pipelines = await getCommitPipelines(commit);
+    const status = computeBranchStatus(pipelines);
+    logger.debug(
+      { branchName, commit, pipelineCount: pipelines.length, status },
+      'Tangled branch status check result',
+    );
+    return status;
   },
 
-  getBranchStatusCheck(
-    _branchName: string,
-    _context: string | null | undefined,
+  async getBranchStatusCheck(
+    branchName: string,
+    context: string | null | undefined,
   ): Promise<BranchStatus | null> {
-    return Promise.resolve(null);
+    if (!context) {
+      return null;
+    }
+    const commit = git.getBranchCommit(branchName);
+    if (!commit) {
+      return null;
+    }
+
+    const pipelines = await getCommitPipelines(commit);
+    return findWorkflowStatus(pipelines, context);
   },
 
   setBranchStatus(_branchStatusConfig: BranchStatusConfig): Promise<void> {
+    // Tangled has no API for external clients to write commit statuses.
     return Promise.resolve();
   },
 

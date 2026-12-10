@@ -1,4 +1,5 @@
 import type {
+  OrgTangledCiDefs,
   OrgTangledReviewPatch,
   OrgTangledTrackTicket,
 } from '@atcute/tangled';
@@ -15,6 +16,9 @@ export interface TangledRepoConfig {
   knotHost: string;
   knotUrl: string;
   defaultBranch: string;
+  spindleDid?: string;
+  /** Resolved Spindle URL; `undefined` while unresolved, `null` if resolution failed. */
+  spindleUrl?: string | null;
 }
 
 /**
@@ -26,7 +30,18 @@ export interface TangledRepoRef {
   repoDid: string;
   name: string;
   defaultBranch?: string;
+  spindleDid?: string;
 }
+
+/**
+ * A single CI pipeline returned by `org.tangled.ci.queryPipelines`.
+ */
+export type TangledPipeline = OrgTangledCiDefs.Pipeline;
+
+/**
+ * A single workflow run inside a CI pipeline.
+ */
+export type TangledWorkflowRun = OrgTangledCiDefs.WorkflowRun;
 
 /**
  * A single `org.tangled.review.patch` round.

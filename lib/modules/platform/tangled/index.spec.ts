@@ -1,9 +1,16 @@
-import { git } from '~test/util.ts';
+import { fakeSha, git, partial } from '~test/util.ts';
 import { GlobalConfig } from '../../../config/global.ts';
+import { REPOSITORY_CHANGED } from '../../../constants/error-messages.ts';
 import { repoFingerprint } from '../util.ts';
 import * as tangled from './index.ts';
 import * as helper from './tangled-helper.ts';
-import type { TangledIssue, TangledPull, TangledRepoRef } from './types.ts';
+import type {
+  TangledIssue,
+  TangledPipeline,
+  TangledPull,
+  TangledRepoRef,
+  TangledWorkflowRun,
+} from './types.ts';
 
 vi.mock('../../../util/git/index.ts');
 vi.mock('./tangled-helper.ts');
@@ -1046,16 +1053,153 @@ describe('modules/platform/tangled/index', () => {
   });
 
   describe('getBranchStatus()', () => {
-    it('should return green', async () => {
-      const status = await tangled.getBranchStatus('branch', true);
-      expect(status).toBe('green');
+    const commitSha = fakeSha('tangled-branch-1');
+    const commitSha2 = fakeSha('tangled-branch-2');
+
+    function mockPipeline(
+      id: string,
+      workflows: {
+        id: string;
+        status: TangledWorkflowRun['status'];
+        name?: string;
+      }[],
+    ): TangledPipeline {
+      return partial<TangledPipeline>({
+        id,
+        workflows: workflows.map((wf) => partial<TangledWorkflowRun>(wf)),
+      });
+    }
+
+    it('throws REPOSITORY_CHANGED when branch commit is not found', async () => {
+      await initFakeRepo({ spindleDid: 'did:web:spindle.tangled.network' });
+      git.getBranchCommit.mockReturnValueOnce(null);
+
+      await expect(tangled.getBranchStatus('deleted', true)).rejects.toThrow(
+        REPOSITORY_CHANGED,
+      );
+    });
+
+    it('returns yellow when repository has no spindle configured', async () => {
+      await initFakeRepo();
+      git.getBranchCommit.mockReturnValueOnce(commitSha);
+
+      const status = await tangled.getBranchStatus('renovate/foo-2.x', true);
+
+      expect(status).toBe('yellow');
+      expect(helperMock.resolveSpindleEndpoint).not.toHaveBeenCalled();
+      expect(helperMock.queryPipelines).not.toHaveBeenCalled();
+    });
+
+    it('returns yellow and caches failure when spindle endpoint cannot be resolved', async () => {
+      await initFakeRepo({ spindleDid: 'did:web:broken.example.com' });
+      git.getBranchCommit.mockReturnValue(commitSha);
+      helperMock.resolveSpindleEndpoint.mockResolvedValueOnce(null);
+
+      const first = await tangled.getBranchStatus('renovate/foo-2.x', true);
+      const second = await tangled.getBranchStatus('renovate/foo-2.x', true);
+
+      expect(first).toBe('yellow');
+      expect(second).toBe('yellow');
+      expect(helperMock.resolveSpindleEndpoint).toHaveBeenCalledTimes(1);
+      expect(helperMock.queryPipelines).not.toHaveBeenCalled();
+    });
+
+    it('resolves spindle once, caches pipelines per commit, and refreshes when commit changes', async () => {
+      await initFakeRepo({ spindleDid: 'did:web:spindle.tangled.network' });
+      helperMock.resolveSpindleEndpoint.mockResolvedValueOnce(
+        'https://spindle.tangled.network',
+      );
+      helperMock.queryPipelines
+        .mockResolvedValueOnce([
+          mockPipeline('p1', [{ id: 'test.yml', status: 'success' }]),
+        ])
+        .mockResolvedValueOnce([
+          mockPipeline('p2', [{ id: 'test.yml', status: 'failed' }]),
+        ]);
+      git.getBranchCommit
+        .mockReturnValueOnce(commitSha)
+        .mockReturnValueOnce(commitSha)
+        .mockReturnValueOnce(commitSha2);
+
+      const first = await tangled.getBranchStatus('renovate/foo-2.x', true);
+      const cached = await tangled.getBranchStatus('renovate/foo-2.x', false);
+      const rebased = await tangled.getBranchStatus('renovate/foo-2.x', true);
+
+      expect(first).toBe('green');
+      expect(cached).toBe('green');
+      expect(rebased).toBe('red');
+      expect(helperMock.resolveSpindleEndpoint).toHaveBeenCalledTimes(1);
+      expect(helperMock.resolveSpindleEndpoint).toHaveBeenCalledWith(
+        'did:web:spindle.tangled.network',
+      );
+      expect(helperMock.queryPipelines).toHaveBeenCalledTimes(2);
+      expect(helperMock.queryPipelines).toHaveBeenNthCalledWith(
+        1,
+        'https://spindle.tangled.network',
+        'did:plc:repo123',
+        commitSha,
+      );
+      expect(helperMock.queryPipelines).toHaveBeenNthCalledWith(
+        2,
+        'https://spindle.tangled.network',
+        'did:plc:repo123',
+        commitSha2,
+      );
     });
   });
 
   describe('getBranchStatusCheck()', () => {
-    it('should return null', async () => {
-      const status = await tangled.getBranchStatusCheck('branch', 'context');
+    const commitSha = fakeSha('tangled-check-1');
+
+    it('returns null when context is empty or branch commit is missing', async () => {
+      await initFakeRepo({ spindleDid: 'did:web:spindle.tangled.network' });
+      git.getBranchCommit.mockReturnValueOnce(null);
+
+      await expect(
+        tangled.getBranchStatusCheck('branch', ''),
+      ).resolves.toBeNull();
+      await expect(
+        tangled.getBranchStatusCheck('missing', 'test.yml'),
+      ).resolves.toBeNull();
+      expect(helperMock.queryPipelines).not.toHaveBeenCalled();
+    });
+
+    it('returns null when repository has no spindle configured', async () => {
+      await initFakeRepo();
+      git.getBranchCommit.mockReturnValueOnce(commitSha);
+
+      const status = await tangled.getBranchStatusCheck('branch', 'test.yml');
+
       expect(status).toBeNull();
+    });
+
+    it('returns workflow status by name or id and reuses commit pipeline cache', async () => {
+      await initFakeRepo({ spindleDid: 'did:web:spindle.tangled.network' });
+      helperMock.resolveSpindleEndpoint.mockResolvedValueOnce(
+        'https://spindle.tangled.network',
+      );
+      helperMock.queryPipelines.mockResolvedValueOnce([
+        partial<TangledPipeline>({
+          id: 'p1',
+          workflows: [
+            partial<TangledWorkflowRun>({
+              id: 'test.yml',
+              name: 'CI Tests',
+              status: 'running',
+            }),
+          ],
+        }),
+      ]);
+      git.getBranchCommit.mockReturnValue(commitSha);
+
+      const byName = await tangled.getBranchStatusCheck('branch', 'CI Tests');
+      const byId = await tangled.getBranchStatusCheck('branch', 'test.yml');
+      const missing = await tangled.getBranchStatusCheck('branch', 'other.yml');
+
+      expect(byName).toBe('yellow');
+      expect(byId).toBe('yellow');
+      expect(missing).toBeNull();
+      expect(helperMock.queryPipelines).toHaveBeenCalledTimes(1);
     });
   });
 
