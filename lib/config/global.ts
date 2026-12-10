@@ -73,6 +73,7 @@ export class GlobalConfig {
     'tangledAppviewUrl',
     'tangledSshHost',
     'tangledSshPort',
+    'tangledWebUrl',
     'toolSettings',
     'userAgent',
   ] as const satisfies readonly (

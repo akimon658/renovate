@@ -28,6 +28,7 @@ import type {
 } from '../types.ts';
 import { repoFingerprint } from '../util.ts';
 import { smartTruncate } from '../utils/pr-body.ts';
+import { readOnlyIssueBody } from '../utils/read-only-issue-body.ts';
 import * as helper from './tangled-helper.ts';
 import type { TangledLabel, TangledPull, TangledRepoConfig } from './types.ts';
 import {
@@ -42,6 +43,7 @@ export const id = 'tangled';
 
 const defaults = {
   appview: 'https://api.tangled.org/',
+  webUrl: 'https://tangled.org/',
   sshHost: 'tangled.org',
   sshPort: 22,
 };
@@ -60,6 +62,7 @@ const issueNumberToRkey = new Map<number, string>();
 
 export function resetPlatform(): void {
   defaults.appview = 'https://api.tangled.org/';
+  defaults.webUrl = 'https://tangled.org/';
   defaults.sshHost = 'tangled.org';
   defaults.sshPort = 22;
   config = {} as any;
@@ -159,6 +162,7 @@ const platform: Platform = {
     password,
     gitAuthor,
     tangledAppviewUrl,
+    tangledWebUrl,
     tangledSshHost,
     tangledSshPort,
   }: PlatformParams): Promise<PlatformResult> {
@@ -179,6 +183,13 @@ const platform: Platform = {
     if (!regEx(/^https?:\/\//).test(defaults.appview)) {
       throw new Error(
         `Init: Invalid tangledAppviewUrl for Tangled: ${defaults.appview}`,
+      );
+    }
+
+    defaults.webUrl = ensureTrailingSlash(tangledWebUrl ?? defaults.webUrl);
+    if (!regEx(/^https?:\/\//).test(defaults.webUrl)) {
+      throw new Error(
+        `Init: Invalid tangledWebUrl for Tangled: ${defaults.webUrl}`,
       );
     }
 
@@ -264,6 +275,7 @@ const platform: Platform = {
     cachedIssueList = null;
     prNumberToUri.clear();
     prNumberToRkey.clear();
+    prNumberToLabels.clear();
     issueNumberToRkey.clear();
 
     // Parse repository identifier: "handle/repo-name"
@@ -900,10 +912,12 @@ const platform: Platform = {
   },
 
   massageMarkdown(prBody: string, rebaseLabel = 'rebase'): string {
-    // Tangled PR records live in the repository account on the knot, so only
-    // Renovate can edit the body or title. Replace the unusable rebase/retry
-    // checkbox with the label maintainers can apply instead.
-    let body = prBody
+    // Tangled Web UI renders task-list checkboxes as disabled and restricts
+    // ticket body editing to the author, so interactive checkboxes on PRs and
+    // the Dependency Dashboard cannot be toggled by maintainers. Strip
+    // dashboard checkboxes via readOnlyIssueBody and replace the PR rebase
+    // checkbox with label instructions.
+    let body = readOnlyIssueBody(prBody)
       .replace(
         'you tick the rebase/retry checkbox',
         `you add the _${rebaseLabel}_ label`,
@@ -914,13 +928,14 @@ const platform: Platform = {
       )
       .replace(regEx(`\n---\n\n.*?<!-- rebase-check -->.*?\n`), '');
 
+    // Tangled Web UI rewrites any non-absolute link (including root-relative
+    // paths) to the repo file browser (/tree/<ref>/...), so emit full URLs
+    // using the configured web frontend origin.
     if (config.repository) {
+      const repoUrl = `${defaults.webUrl}${config.repository}`;
       body = body
-        .replace(regEx(/\]\(\.\.\/pull\//g), `](/${config.repository}/pulls/`)
-        .replace(
-          regEx(/\]\(\.\.\/issues\//g),
-          `](/${config.repository}/issues/`,
-        );
+        .replace(regEx(/\]\(\.\.\/pull\//g), `](${repoUrl}/pulls/`)
+        .replace(regEx(/\]\(\.\.\/issues\//g), `](${repoUrl}/issues/`);
     } else {
       body = body.replace(regEx(/\]\(\.\.\/pull\//g), '](../pulls/');
     }
@@ -929,7 +944,9 @@ const platform: Platform = {
   },
 
   maxBodyLength(): number {
-    return 1_000_000;
+    // org.tangled.markup.markdown enforces a 65,536-grapheme limit on ticket
+    // bodies; leave headroom similar to GitHub's 50,000-char cap.
+    return 50_000;
   },
 };
 

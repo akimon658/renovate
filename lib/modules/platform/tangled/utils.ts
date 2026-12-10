@@ -1,4 +1,4 @@
-import { isString } from '@sindresorhus/is';
+import { isPlainObject, isString } from '@sindresorhus/is';
 import { regEx } from '../../../util/regex.ts';
 import type { LongCommitSha } from '../../../util/schema-utils/git.ts';
 import { getPrBodyStruct } from '../pr-body.ts';
@@ -146,14 +146,16 @@ export function toRenovatePr(pull: TangledPull): Pr | null {
  * Extract label definition rkeys from a ticket record's `tangledLabels`.
  */
 export function extractLabelKeys(record: unknown): string[] {
-  const tokens = (record as { tangledLabels?: { key?: string }[] } | undefined)
-    ?.tangledLabels;
-  if (!Array.isArray(tokens)) {
+  if (!isPlainObject(record) || !Array.isArray(record.tangledLabels)) {
     return [];
   }
-  return tokens
-    .map((token) => token.key)
-    .filter((key): key is string => isString(key) && key.length > 0);
+  const keys: string[] = [];
+  for (const token of record.tangledLabels) {
+    if (isPlainObject(token) && isString(token.key) && token.key.length > 0) {
+      keys.push(token.key);
+    }
+  }
+  return keys;
 }
 
 /**

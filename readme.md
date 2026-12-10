@@ -19,6 +19,7 @@ module.exports = {
   password: 'xxxx-xxxx-xxxx-xxxx', // App Password
   gitAuthor: 'Renovate Bot <renovate@example.com>', // Required for Tangled
   // tangledAppviewUrl: 'https://api.tangled.org', // Bobbin API appview, for reading labels
+  // tangledWebUrl: 'https://tangled.org', // Web frontend URL, for PR/issue links
   // tangledSshHost: 'tangled.org', // Knotserver SSH hostname for git operations
   // tangledSshPort: 22, // Knotserver SSH port
   repositories: [
@@ -39,15 +40,15 @@ export RENOVATE_REPOSITORIES='["owner-handle.bsky.social/repo-name"]'
 
 ## Current Limitations
 
-| Feature                                   | Status                                                   |
-| ----------------------------------------- | -------------------------------------------------------- |
-| Create / update / close / merge PRs       | Supported                                                |
-| Read files (`getRawFile` / `getJsonFile`) | Supported                                                |
-| Repository autodiscovery (`getRepos`)     | Not supported — list repos explicitly in `repositories`  |
-| Issues / Dependency Dashboard             | Supported                                                |
-| Branch status checks                      | Not supported (always returns `green`)                   |
-| Reviewers / assignees                     | Not supported (no-op)                                    |
-| Labels                                    | Supported (read/remove on PRs, apply existing on issues) |
+| Feature                                   | Status                                                                 |
+| ----------------------------------------- | ---------------------------------------------------------------------- |
+| Create / update / close / merge PRs       | Supported                                                              |
+| Read files (`getRawFile` / `getJsonFile`) | Supported                                                              |
+| Repository autodiscovery (`getRepos`)     | Not supported — list repos explicitly in `repositories`                |
+| Issues / Dependency Dashboard             | Supported (read-only — Tangled Web UI disables interactive checkboxes) |
+| Branch status checks                      | Not supported (always returns `green`)                                 |
+| Reviewers / assignees                     | Not supported (no-op)                                                  |
+| Labels                                    | Supported (read/remove on PRs, apply existing on issues)               |
 
 ---
 

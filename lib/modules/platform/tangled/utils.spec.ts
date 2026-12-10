@@ -208,6 +208,7 @@ describe('modules/platform/tangled/utils', () => {
       const keys = extractLabelKeys({
         tangledLabels: [
           { $type: 'org.tangled.label.defs#labelToken', key: 'deps' },
+          null,
           { $type: 'org.tangled.label.defs#labelToken', key: '' },
           { $type: 'org.tangled.label.defs#labelToken' },
           { $type: 'org.tangled.label.defs#labelToken', key: 'renovate' },

@@ -34,8 +34,8 @@ export interface TangledRepoRef {
 export type TangledPatch = OrgTangledReviewPatch.Main;
 
 /**
- * A single `org.tangled.track.ticket` record acting as a pull request
- * (i.e. with `targetBranch` set).
+ * A single `org.tangled.track.ticket` record (an issue, or a pull request
+ * when `targetBranch` is set).
  */
 export type TangledTicket = OrgTangledTrackTicket.Main;
 

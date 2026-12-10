@@ -869,7 +869,7 @@ export async function listIssueRecords(
     });
     const url = `${ensureTrailingSlash(appview)}xrpc/org.tangled.repo.listIssues?${query}`;
     const res = await tangledHttp.getJsonUnchecked<{
-      items: {
+      items?: {
         uri: string;
         cid?: string;
         value: unknown;
@@ -877,7 +877,7 @@ export async function listIssueRecords(
       }[];
       cursor?: string;
     }>(url);
-    items.push(...res.body.items);
+    items.push(...coerceArray(res.body.items));
     cursor = res.body.cursor;
   } while (cursor);
 

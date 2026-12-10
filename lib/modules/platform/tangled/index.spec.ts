@@ -171,6 +171,17 @@ describe('modules/platform/tangled/index', () => {
       ).rejects.toThrow('Invalid tangledAppviewUrl');
     });
 
+    it('should throw on invalid tangledWebUrl', async () => {
+      await expect(
+        tangled.initPlatform({
+          username: 'user',
+          password: 'pass',
+          gitAuthor: 'User <user@example.com>',
+          tangledWebUrl: 'tangled.org',
+        }),
+      ).rejects.toThrow('Invalid tangledWebUrl');
+    });
+
     it('should throw on invalid tangledSshHost', async () => {
       await expect(
         tangled.initPlatform({
@@ -199,6 +210,7 @@ describe('modules/platform/tangled/index', () => {
         password: 'pass',
         gitAuthor: 'User <user@example.com>',
         tangledAppviewUrl: 'https://bobbin.example.com',
+        tangledWebUrl: 'https://tangled.example.com',
         tangledSshHost: 'knot.example.com',
         tangledSshPort: 2222,
       });
@@ -1585,17 +1597,27 @@ describe('modules/platform/tangled/index', () => {
       expect(result).toBe('adding the _rebase_ label');
     });
 
-    it('massageMarkdown rewrites pull links to ../pulls/ when repo is uninitialized', () => {
-      const result = tangled.massageMarkdown(
+    it('massageMarkdown strips Dependency Dashboard checkboxes and instructions', () => {
+      const body = [
+        'The following updates have all been created. To force a retry/rebase of any, click on a checkbox below.',
+        '',
         ' - [ ] <!-- rebase-branch=renovate/foo -->[Update foo](../pull/12)',
-      );
+        ' - [ ] <!-- rebase-all-open-prs -->**Click on this checkbox to rebase all open PRs at once**',
+      ].join('\n');
+
+      const result = tangled.massageMarkdown(body);
 
       expect(result).toBe(
-        ' - [ ] <!-- rebase-branch=renovate/foo -->[Update foo](../pulls/12)',
+        [
+          'The following updates have all been created.',
+          '',
+          ' - [Update foo](../pulls/12)',
+          '',
+        ].join('\n'),
       );
     });
 
-    it('massageMarkdown rewrites pull and issue links to repo-root paths when repo is initialized', async () => {
+    it('massageMarkdown rewrites pull and issue links to full tangled.org URLs when repo is initialized', async () => {
       await initFakeRepo();
 
       const result = tangled.massageMarkdown(
@@ -1603,12 +1625,30 @@ describe('modules/platform/tangled/index', () => {
       );
 
       expect(result).toBe(
-        'See [Update foo](/owner.bsky.social/my-repo/pulls/12) and [Dependency Dashboard](/owner.bsky.social/my-repo/issues/42)',
+        'See [Update foo](https://tangled.org/owner.bsky.social/my-repo/pulls/12) and [Dependency Dashboard](https://tangled.org/owner.bsky.social/my-repo/issues/42)',
       );
     });
 
-    it('maxBodyLength returns large number', () => {
-      expect(tangled.maxBodyLength()).toBe(1_000_000);
+    it('massageMarkdown uses custom tangledWebUrl for pull and issue links', async () => {
+      await tangled.initPlatform({
+        username: 'user',
+        password: 'pass',
+        gitAuthor: 'User <user@example.com>',
+        tangledWebUrl: 'https://tangled.example.com',
+      });
+      await initFakeRepo();
+
+      const result = tangled.massageMarkdown(
+        'See [Update foo](../pull/12) and [Dependency Dashboard](../issues/42)',
+      );
+
+      expect(result).toBe(
+        'See [Update foo](https://tangled.example.com/owner.bsky.social/my-repo/pulls/12) and [Dependency Dashboard](https://tangled.example.com/owner.bsky.social/my-repo/issues/42)',
+      );
+    });
+
+    it('maxBodyLength returns 50_000', () => {
+      expect(tangled.maxBodyLength()).toBe(50_000);
     });
   });
 });

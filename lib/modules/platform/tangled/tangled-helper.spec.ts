@@ -1303,6 +1303,16 @@ describe('modules/platform/tangled/tangled-helper', () => {
         expect.stringContaining('cursor=next-page'),
       );
     });
+
+    it('returns an empty list when items is missing from response', async () => {
+      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
+        body: {},
+      });
+
+      const issues = await helper.listIssueRecords(repoDid, appview);
+
+      expect(issues).toEqual([]);
+    });
   });
 
   describe('getIssueRecord', () => {
