@@ -5,19 +5,19 @@ ARG BASE_IMAGE_TYPE=slim
 # --------------------------------------
 # slim image
 # --------------------------------------
-FROM ghcr.io/renovatebot/base-image:14.11.3@sha256:b7ce17441a77bef20c03eed33419169fd246c4cf9686f4c9677e08af2b01b83b AS slim-base
+FROM ghcr.io/renovatebot/base-image:14.13.4@sha256:a2d561f430795b3b609267b4a304d205ffdd845091e2bfc43af38aac7c94952a AS slim-base
 
 # --------------------------------------
 # full image
 # --------------------------------------
-FROM ghcr.io/renovatebot/base-image:14.11.3-full@sha256:4f571a08942a1704ef9d05ca657574603b4ffdf49fd90c8536cf773f86ec4bfa AS full-base
+FROM ghcr.io/renovatebot/base-image:14.13.4-full@sha256:af60cd8b0c745192bfbc785745ef085de5a9ad7c179406aa8a68e8dce83cf28b AS full-base
 
 ENV RENOVATE_BINARY_SOURCE=global
 
 # --------------------------------------
 # build image
 # --------------------------------------
-FROM --platform=$BUILDPLATFORM ghcr.io/renovatebot/base-image:14.11.3@sha256:b7ce17441a77bef20c03eed33419169fd246c4cf9686f4c9677e08af2b01b83b AS build
+FROM --platform=$BUILDPLATFORM ghcr.io/renovatebot/base-image:14.13.4@sha256:a2d561f430795b3b609267b4a304d205ffdd845091e2bfc43af38aac7c94952a AS build
 
 # We want a specific node version here
 # renovate: datasource=github-releases packageName=containerbase/node-prebuild versioning=node
@@ -49,6 +49,7 @@ RUN set -ex; \
   curl -fsSL "https://github.com/containerbase/node-prebuild/releases/download/${ver}/node-${ver}-${ARCH}.tar.xz" -o ${temp_dir}/node.tar.xz; \
   bsdtar --strip 1 -C ${temp_dir} -xf ${temp_dir}/node.tar.xz; \
   cp ${temp_dir}/bin/node ./node; \
+  chmod 0111 ./node; \
   true
 
 # prepare pnpm env
