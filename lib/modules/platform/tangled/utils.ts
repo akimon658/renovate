@@ -2,7 +2,6 @@ import { isPlainObject, isString } from '@sindresorhus/is';
 import { DateTime } from 'luxon';
 import { logger } from '../../../logger/index.ts';
 import type { BranchStatus } from '../../../types/index.ts';
-import { coerceArray } from '../../../util/array.ts';
 import { regEx } from '../../../util/regex.ts';
 import type { LongCommitSha } from '../../../util/schema-utils/git.ts';
 import { getPrBodyStruct } from '../pr-body.ts';
@@ -221,7 +220,9 @@ export function mapWorkflowStatus(status: string): BranchStatus {
   return mapped;
 }
 
-function parseCreatedAtMillis(createdAt: string | undefined): number | null {
+function parseCreatedAtMillis(
+  createdAt: string | null | undefined,
+): number | null {
   if (!createdAt) {
     return null;
   }
@@ -247,7 +248,7 @@ export function getLatestWorkflowRuns(
   const sorted = [...pipelines].sort(comparePipelines);
   const latestById = new Map<string, TangledWorkflowRun>();
   for (const pipeline of sorted) {
-    for (const workflow of coerceArray(pipeline.workflows)) {
+    for (const workflow of pipeline.workflows) {
       latestById.set(workflow.id, workflow);
     }
   }

@@ -1,62 +1,87 @@
-import type {} from '@atcute/atproto';
-import { Client, ok, simpleFetchHandler } from '@atcute/client';
-import { PasswordSession } from '@atcute/password-session';
+import { isObject, isString } from '@sindresorhus/is';
 import type {
-  OrgTangledReviewPatch,
-  OrgTangledTrackTicket,
-} from '@atcute/tangled';
-import { isObject } from '@sindresorhus/is';
+  AnyTangled,
+  PipelineHandle,
+  RepoHandle,
+  Tangled,
+  UserAuth,
+} from '@tangled-org/sdk';
+import {
+  AtUri,
+  GitOid,
+  RefName,
+  RepoId,
+  Revision,
+  Rkey,
+  createTangled,
+  didWebFor,
+} from '@tangled-org/sdk';
 import { DateTime } from 'luxon';
 import { logger } from '../../../logger/index.ts';
 import { coerceArray } from '../../../util/array.ts';
-import { isNotFound } from '../../../util/http/status.ts';
 import { TangledHttp } from '../../../util/http/tangled.ts';
 import { regEx } from '../../../util/regex.ts';
-import {
-  ensureTrailingSlash,
-  getQueryString,
-  parseUrl,
-} from '../../../util/url.ts';
 import type {
   ResubmitPullResult,
   TangledIssue,
   TangledIssueStatus,
   TangledLabel,
   TangledLabelToken,
-  TangledPipeline,
+  TangledPatch,
   TangledPull,
   TangledPullStatus,
-  TangledRepoRef,
 } from './types.ts';
-import { rkeyFromUri } from './utils.ts';
+import { rkeyFromUri, ticketNumberToPrNumber } from './utils.ts';
 
-const tangledHttp = new TangledHttp();
+const DEFAULT_APPVIEW = 'https://api.tangled.org/';
 
-let session: PasswordSession | null = null;
-let pdsClient: Client | null = null;
+let tangledHttp = new TangledHttp();
+let publicClient: Tangled | null = null;
+let authedClient: Tangled<UserAuth> | null = null;
 let botDid = '';
 let botHandle = '';
 
 /**
- * Base-32 sortable charset used by AT Protocol TIDs.
+ * Initialize the SDK client for an appview origin.
+ * Safe to call when unauthenticated; reads use the public client until
+ * `createSession` upgrades to an authenticated client.
  */
-const TID_CHARSET = '234567abcdefghijklmnopqrstuvwxyz';
-
-/**
- * Generate a new TID (Timestamp-based ID) for use as a record key.
- */
-function generateTid(): string {
-  const timestamp = BigInt(Date.now()) * 1000n;
-  const clockId = BigInt(Math.floor(Math.random() * 1024));
-  const value = (timestamp << 10n) | clockId;
-
-  let result = '';
-  let remaining = value;
-  for (let i = 0; i < 13; i++) {
-    result = TID_CHARSET[parseInt((remaining & 31n).toString(), 10)] + result;
-    remaining >>= 5n;
+export function initClient(appview: string): void {
+  const normalized = appview.replace(regEx(/\/+$/), '') || DEFAULT_APPVIEW;
+  tangledHttp = new TangledHttp();
+  authedClient = null;
+  botDid = '';
+  botHandle = '';
+  function fetchFn(
+    input: string | URL | Request,
+    init?: RequestInit,
+  ): Promise<Response> {
+    return tangledHttp.fetch(input, init);
   }
-  return result;
+  // TangledHttp/HttpBase already handles retries and Retry-After, so the
+  // SDK must not retry on top of it.
+  publicClient = createTangled({
+    appview: normalized,
+    fetch: fetchFn,
+    retry: false,
+  });
+}
+
+function activeClient(): AnyTangled {
+  if (authedClient) {
+    return authedClient;
+  }
+  if (!publicClient) {
+    initClient(DEFAULT_APPVIEW);
+  }
+  return publicClient!;
+}
+
+function requireAuthed(): Tangled<UserAuth> {
+  if (!authedClient) {
+    throw new Error('Not authenticated - call createSession first');
+  }
+  return authedClient;
 }
 
 /**
@@ -64,450 +89,130 @@ function generateTid(): string {
  * Returns the bot's DID and handle.
  */
 export async function createSession(
-  service: string,
   identifier: string,
   password: string,
-): Promise<{ did: string; handle: string; pdsUrl: string }> {
-  session = await PasswordSession.login({
-    service,
-    identifier,
+): Promise<{ did: string; handle: string }> {
+  if (!publicClient) {
+    initClient(DEFAULT_APPVIEW);
+  }
+  const res = await publicClient!.signIn({
+    identifier: identifier as never,
     password,
   });
-
-  pdsClient = new Client({ handler: session });
-  botDid = session.did;
-  botHandle = session.session.handle;
-
-  return {
-    did: botDid,
-    handle: botHandle,
-    pdsUrl: session.dispatchUrl,
+  if (!res.ok) {
+    throw new Error(
+      `Authentication failed: ${res.error.message ?? res.error.kind}`,
+    );
+  }
+  authedClient = res.data.client;
+  botDid = authedClient.auth.did;
+  const sessionData = res.data.session.session as unknown as {
+    handle?: string;
   };
+  botHandle = sessionData.handle ?? identifier;
+  return { did: botDid, handle: botHandle };
 }
 
 /**
- * Get a service auth JWT for authenticating with a knotserver or index.
+ * Get a service auth JWT for authenticated calls to a knot or other service.
  */
 export async function getServiceAuth(
   aud: string,
   lxm?: string,
 ): Promise<string> {
-  if (!pdsClient) {
-    throw new Error('Not authenticated - call createSession first');
-  }
-
-  const params: Record<string, unknown> = { aud };
+  const authed = requireAuthed();
+  const params: Record<string, string> = { aud };
   if (lxm) {
     params.lxm = lxm;
   }
-
-  const result = await ok(
-    pdsClient.get('com.atproto.server.getServiceAuth', {
-      params: params as any,
-    }),
+  const res = await (authed.raw.pds as any).get(
+    'com.atproto.server.getServiceAuth',
+    { params },
   );
-  return result.token;
+  if (!res.ok) {
+    throw new Error(
+      `Failed to mint service auth for ${aud}: ${(res.data as { error?: string })?.error ?? res.status}`,
+    );
+  }
+  return (res.data as { token: string }).token;
 }
 
-function didFromAtUri(uri: string): string {
-  return uri.split('/')[2];
-}
-
-function knotUrlFromHost(knotHost: string): string {
-  return `https://${knotHost}`;
-}
-
-function didWebFromKnotHost(knotHost: string): string {
-  return `did:web:${knotHost.replace(':', '%3A')}`;
+/**
+ * Best-effort attestation of a knot-written record on the bot's PDS.
+ * Failures are non-fatal.
+ */
+async function attestBestEffort(written: {
+  uri: string;
+  cid: string | null | undefined;
+}): Promise<void> {
+  if (!written?.uri || !written?.cid) {
+    return;
+  }
+  /* v8 ignore next -- all attest callers require auth, defensive */
+  if (!authedClient) {
+    return;
+  }
+  try {
+    const res = await authedClient.attest({
+      uri: written.uri as never,
+      cid: written.cid as never,
+    });
+    if (!res.ok) {
+      logger.debug(
+        { err: res.error, uri: written.uri },
+        'Failed to attest knot-written record',
+      );
+    }
+  } catch (err) {
+    logger.debug({ err, uri: written.uri }, 'Failed to attest record');
+  }
 }
 
 /**
  * Authenticated write to a knot hosting a repo DID's records.
- *
  * The audience is the repo DID itself, bound to the XRPC method.
  */
 async function knotPost<T>(
-  repoDid: string,
-  knotUrl: string,
+  repo: RepoHandle<any>,
   nsid: string,
   input: unknown,
 ): Promise<T> {
-  const token = await getServiceAuth(repoDid, nsid);
-  const url = `${knotUrl.replace(regEx(/\/$/), '')}/xrpc/${nsid}`;
-  const res = await tangledHttp.postJson<T>(url, {
-    body: input,
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
+  const authed = requireAuthed();
+  const token = await getServiceAuth(repo.did, nsid);
+  const res = await (authed.raw.knot(repo.knot.origin) as any).post(nsid, {
+    input,
+    headers: { authorization: `Bearer ${token}` },
   });
-  return res.body;
+  if (!res.ok) {
+    const err = new Error(`Knot request failed: ${nsid}`);
+    (err as unknown as Record<string, unknown>).data = res.data;
+    (err as unknown as Record<string, unknown>).status = res.status;
+    throw err;
+  }
+  return res.data as T;
 }
 
 async function knotGetRecord(
-  knotUrl: string,
-  repoDid: string,
+  repo: RepoHandle<any>,
   collection: string,
   rkey: string,
 ): Promise<{ uri: string; cid?: string; value: any }> {
-  const query = getQueryString({ repo: repoDid, collection, rkey });
-  const url = `${knotUrl.replace(regEx(/\/$/), '')}/xrpc/com.atproto.repo.getRecord?${query}`;
-  const res = await tangledHttp.getJsonUnchecked<{
-    uri: string;
-    cid?: string;
-    value: any;
-  }>(url);
-  return res.body;
-}
-
-async function knotListRecords(
-  knotUrl: string,
-  repoDid: string,
-  collection: string,
-  limit = 100,
-): Promise<{ uri: string; cid?: string; value: any }[]> {
-  const records: { uri: string; cid?: string; value: any }[] = [];
-  let cursor: string | undefined;
-  do {
-    const query = getQueryString({
-      repo: repoDid,
-      collection,
-      limit,
-      ...(cursor ? { cursor } : {}),
-    });
-    const url = `${knotUrl.replace(regEx(/\/$/), '')}/xrpc/com.atproto.repo.listRecords?${query}`;
-    const res = await tangledHttp.getJsonUnchecked<{
-      records: { uri: string; cid?: string; value: any }[];
-      cursor?: string;
-    }>(url);
-    records.push(...res.body.records);
-    cursor = res.body.cursor;
-  } while (cursor);
-  return records;
-}
-
-/**
- * Claim a knot-written record on the bot's own PDS, the way the web app
- * does, so the record is visible as the bot's own action.
- * Failures are non-fatal.
- */
-async function attest(uri: string, cid: string): Promise<void> {
-  if (!pdsClient) {
-    throw new Error('Not authenticated');
-  }
-  try {
-    await ok(
-      pdsClient.post('com.atproto.repo.createRecord', {
-        input: {
-          repo: botDid as any,
-          collection: 'org.tangled.graph.attestation' as any,
-          rkey: generateTid() as any,
-          record: {
-            $type: 'org.tangled.graph.attestation',
-            subject: { uri, cid },
-            createdAt: DateTime.utc().toISO(),
-          },
-        },
-      }),
-    );
-  } catch (err) {
-    logger.debug({ err, uri }, 'Failed to attest knot-written record');
-  }
-}
-
-/**
- * Get the branch head commit from the index.
- */
-export async function getBranchHead(
-  repoDid: string,
-  branch: string,
-  appview: string,
-): Promise<string> {
-  const query = getQueryString({ repo: repoDid, ref: `refs/heads/${branch}` });
-  const url = `${ensureTrailingSlash(appview)}xrpc/org.tangled.temp.git.getRef?${query}`;
-  const res = await tangledHttp.getJsonUnchecked<{ oid: string }>(url);
-  if (!res.body?.oid) {
-    throw new Error(`Could not determine head for branch "${branch}"`);
-  }
-  return res.body.oid;
-}
-
-/**
- * Get the merge base of two commits from the index.
- */
-export async function getMergeBase(
-  repoDid: string,
-  base: string,
-  head: string,
-  appview: string,
-): Promise<string> {
-  const query = getQueryString({ repos: [repoDid], base, head });
-  const url = `${ensureTrailingSlash(appview)}xrpc/org.tangled.temp.git.getMergeBase?${query}`;
-  const res = await tangledHttp.getJsonUnchecked<{ commit: string }>(url);
-  if (!res.body?.commit) {
-    throw new Error('Could not determine merge base');
-  }
-  return res.body.commit;
-}
-
-/**
- * Get the default branch and its head from the index.
- */
-export async function getDefaultBranch(
-  repoDid: string,
-  appview: string,
-): Promise<{ name: string; hash: string }> {
-  const query = getQueryString({ repo: repoDid, limit: 100 });
-  const url = `${ensureTrailingSlash(appview)}xrpc/org.tangled.temp.git.listBranches?${query}`;
-  const res = await tangledHttp.getJsonUnchecked<{
-    defaultBranch?: string;
-    branches?: { name: string; oid: string }[];
-  }>(url);
-  const name = res.body?.defaultBranch;
-  if (!name) {
-    throw new Error(`Could not determine default branch for ${repoDid}`);
-  }
-  const branch = res.body.branches?.find((b) => b.name === name);
-  if (branch?.oid) {
-    return { name, hash: branch.oid };
-  }
-  // Fall back to a direct ref lookup when the list omits the OID.
-  const hash = await getBranchHead(repoDid, name, appview);
-  return { name, hash };
-}
-
-/**
- * Read a file from a repository via the index blob endpoint.
- */
-export async function getBlob(
-  repoDid: string,
-  ref: string,
-  path: string,
-  appview: string,
-): Promise<string | null> {
-  const query = getQueryString({ repo: repoDid, ref, path });
-  const url = `${ensureTrailingSlash(appview)}xrpc/org.tangled.temp.git.getBlob?${query}`;
-
-  try {
-    const res = await tangledHttp.getText(url);
-    return res.body;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Get a format-patch between two commits from the index.
- */
-export async function getFormatPatch(
-  repoDid: string,
-  from: string,
-  to: string,
-  appview: string,
-): Promise<string> {
-  const query = getQueryString({ repo: repoDid, from, to });
-  const url = `${ensureTrailingSlash(appview)}xrpc/org.tangled.temp.git.formatPatch?${query}`;
-  const res = await tangledHttp.getText(url);
-  return res.body;
-}
-
-interface TicketRecordInput {
-  title: string;
-  body?: string;
-  targetBranch?: string;
-  tangledLabels?: TangledLabelToken[];
-}
-
-function toLabelTokens(keys: string[]): TangledLabelToken[] {
-  return keys.map((key) => ({
-    $type: 'org.tangled.label.defs#labelToken',
-    key,
-  }));
-}
-
-function toTicketRecord(input: TicketRecordInput): Record<string, unknown> {
-  const now = DateTime.utc().toISO();
-  const record: Record<string, unknown> = {
-    $type: 'org.tangled.track.ticket',
-    title: {
-      $type: 'org.tangled.markup.markdown#inline',
-      text: input.title,
-    },
-    state: 'open',
-    createdAt: now,
-  };
-  if (input.targetBranch) {
-    record.targetBranch = input.targetBranch;
-  }
-  if (input.body?.trim()) {
-    record.body = {
-      $type: 'org.tangled.markup.markdown',
-      text: input.body,
-    };
-  }
-  if (input.tangledLabels?.length) {
-    record.tangledLabels = input.tangledLabels;
-  }
-  return record;
-}
-
-/**
- * Create an issue ticket on the repository knot.
- */
-export async function createIssueRecord(
-  repoDid: string,
-  knotUrl: string,
-  title: string,
-  body: string,
-  labelKeys?: string[],
-): Promise<{ uri: string; cid: string; rkey: string }> {
-  if (!pdsClient) {
-    throw new Error('Not authenticated');
-  }
-
-  const tangledLabels = labelKeys?.length
-    ? toLabelTokens(labelKeys)
-    : undefined;
-  const ticket = toTicketRecord({ title, body, tangledLabels });
-  const created = await knotPost<{ uri: string; cid: string }>(
-    repoDid,
-    knotUrl,
-    'com.atproto.repo.createRecord',
+  const authed = requireAuthed();
+  const token = await getServiceAuth(repo.did, 'com.atproto.repo.getRecord');
+  const res = await (authed.raw.knot(repo.knot.origin) as any).get(
+    'com.atproto.repo.getRecord',
     {
-      repo: repoDid,
-      collection: 'org.tangled.track.ticket',
-      record: ticket,
+      params: { repo: repo.did, collection, rkey },
+      headers: { authorization: `Bearer ${token}` },
     },
   );
-  const rkey = rkeyFromUri(created.uri);
-  await attest(created.uri, created.cid);
-
-  return { uri: created.uri, cid: created.cid, rkey };
-}
-
-/**
- * Create a pull request the way the web app does: a ticket on the repo,
- * then a patch from the merge base to the source head.
- */
-export async function createPullRecord(
-  repoDid: string,
-  knotUrl: string,
-  targetBranch: string,
-  sourceBranch: string,
-  sourceHead: string,
-  base: string,
-  title: string,
-  body: string,
-): Promise<{ uri: string; cid: string; rkey: string }> {
-  if (!pdsClient) {
-    throw new Error('Not authenticated');
-  }
-
-  const ticket = toTicketRecord({ title, body, targetBranch });
-  const created = await knotPost<{ uri: string; cid: string }>(
-    repoDid,
-    knotUrl,
-    'com.atproto.repo.createRecord',
-    {
-      repo: repoDid,
-      collection: 'org.tangled.track.ticket',
-      record: ticket,
-    },
-  );
-  const rkey = rkeyFromUri(created.uri);
-
-  try {
-    const patch = await knotPost<{ uri: string; cid: string }>(
-      repoDid,
-      knotUrl,
-      'org.tangled.review.submitPatch',
-      {
-        repo: repoDid,
-        patch: {
-          ticket: rkey,
-          base: { oid: base },
-          head: { oid: sourceHead },
-          sourceRepo: repoDid,
-          sourceBranch,
-        },
-      },
-    );
-    // Claim both records on the bot's PDS. Best-effort.
-    await attest(created.uri, created.cid);
-    await attest(patch.uri, patch.cid);
-  } catch (err) {
-    // Roll back the ticket when the patch is refused, mirroring tng-cli.
-    try {
-      const token = await getServiceAuth(
-        repoDid,
-        'com.atproto.repo.deleteRecord',
-      );
-      await tangledHttp.postJson(
-        `${knotUrl.replace(regEx(/\/$/), '')}/xrpc/com.atproto.repo.deleteRecord`,
-        {
-          body: {
-            repo: repoDid,
-            collection: 'org.tangled.track.ticket',
-            rkey,
-          },
-          headers: { Authorization: `Bearer ${token}` },
-        },
-      );
-    } catch (deleteErr) {
-      logger.debug(
-        { err: deleteErr, rkey },
-        'Failed to delete ticket after patch submission failed',
-      );
-    }
+  if (!res.ok) {
+    const err = new Error(`Failed to read record ${collection}/${rkey}`);
+    (err as unknown as Record<string, unknown>).data = res.data;
+    (err as unknown as Record<string, unknown>).status = res.status;
     throw err;
   }
-
-  return { uri: created.uri, cid: created.cid, rkey };
-}
-
-/**
- * Read a ticket record from the knot, returning the record and its
- * current CID (used as a compare-and-swap precondition on writes).
- */
-async function getTicketRecord(
-  repoDid: string,
-  knotUrl: string,
-  rkey: string,
-): Promise<{ record: Record<string, any>; cid?: string; uri: string }> {
-  const res = await knotGetRecord(
-    knotUrl,
-    repoDid,
-    'org.tangled.track.ticket',
-    rkey,
-  );
-  return { record: res.value, cid: res.cid, uri: res.uri };
-}
-
-/**
- * Write a ticket record back to the knot.
- */
-async function putTicketRecord(
-  repoDid: string,
-  knotUrl: string,
-  rkey: string,
-  record: Record<string, unknown>,
-  swapRecord?: string,
-): Promise<{ uri: string; cid: string }> {
-  const clean = Object.fromEntries(
-    Object.entries(record).filter(([key]) => !key.startsWith('x-tngl-')),
-  );
-  const res = await knotPost<{ uri: string; cid: string }>(
-    repoDid,
-    knotUrl,
-    'com.atproto.repo.putRecord',
-    {
-      repo: repoDid,
-      collection: 'org.tangled.track.ticket',
-      rkey,
-      record: clean,
-      ...(swapRecord ? { swapRecord } : {}),
-    },
-  );
-  return res;
+  return res.data;
 }
 
 /**
@@ -518,33 +223,500 @@ function isInvalidSwap(err: unknown): boolean {
   if (!isObject(err)) {
     return false;
   }
-  const response = (err as { response?: unknown }).response;
-  if (!isObject(response)) {
-    return false;
-  }
-  const body = (response as { body?: unknown }).body;
-  if (!isObject(body)) {
-    return false;
-  }
-  return (body as { error?: unknown }).error === 'InvalidSwap';
+  const data = (err as { data?: unknown }).data;
+  return (
+    isObject(data) && (data as { error?: unknown }).error === 'InvalidSwap'
+  );
 }
 
-async function updateTicketRecord(
-  repoDid: string,
-  knotUrl: string,
+/**
+ * Resolve a repository via the SDK index.
+ */
+export async function getRepo(
+  ownerHandle: string,
+  repoName: string,
+): Promise<RepoHandle<any>> {
+  const client = activeClient();
+  const res = await client.repo(RepoId.assert(`${ownerHandle}/${repoName}`));
+  if (!res.ok) {
+    const detail =
+      (res.error as { message?: string }).message ?? res.error.kind;
+    throw new Error(
+      `Tangled repository "${repoName}" was not found for ${ownerHandle}: ${detail}`,
+    );
+  }
+  return res.data as RepoHandle<any>;
+}
+
+/**
+ * Get the branch head commit for a repository.
+ */
+export async function getBranchHead(
+  repo: RepoHandle<any>,
+  branch: string,
+): Promise<string> {
+  const res = await repo.git.commits({
+    at: Revision.branch(RefName.assert(branch)),
+    limit: 1,
+  });
+  if (!res.ok) {
+    throw new Error(
+      `Could not determine head for branch "${branch}": ${res.error.message ?? res.error.kind}`,
+    );
+  }
+  const commit = res.data[0];
+  if (!commit?.oid) {
+    throw new Error(`Could not determine head for branch "${branch}"`);
+  }
+  return commit.oid;
+}
+
+/**
+ * Get the merge base of two commits from the index.
+ */
+export async function getMergeBase(
+  repo: RepoHandle<any>,
+  base: string,
+  head: string,
+): Promise<string> {
+  const client = activeClient();
+  const res = await (client.raw.bobbin as any).get(
+    'org.tangled.temp.git.getMergeBase',
+    { params: { repos: [repo.did], base, head } },
+  );
+  if (!res.ok) {
+    throw new Error('Could not determine merge base');
+  }
+  const commit = (res.data as { commit?: string })?.commit;
+  if (!commit) {
+    throw new Error('Could not determine merge base');
+  }
+  return commit;
+}
+
+/**
+ * Get the default branch and its head.
+ */
+export async function getDefaultBranch(
+  repo: RepoHandle<any>,
+): Promise<{ name: string; hash: string }> {
+  const res = await repo.git.branches({ limit: 100 });
+  if (!res.ok) {
+    throw new Error(
+      `Could not determine default branch: ${res.error.message ?? res.error.kind}`,
+    );
+  }
+  const name = res.data.default;
+  if (!name) {
+    throw new Error(`Could not determine default branch`);
+  }
+  const branch = res.data.branches?.find((b) => b.name === name);
+  if (branch?.head) {
+    return { name, hash: branch.head };
+  }
+  // Fall back to a direct ref lookup when the list omits the OID.
+  const hash = await getBranchHead(repo, name);
+  return { name, hash };
+}
+
+/**
+ * Read a file from a repository. Returns null on failure.
+ */
+export async function getRawFile(
+  repo: RepoHandle<any>,
+  path: string,
+  ref: string,
+): Promise<string | null> {
+  try {
+    const file = repo.git.file(path, {
+      at: GitOid.is(ref)
+        ? Revision.commit(ref)
+        : Revision.branch(RefName.assert(ref)),
+    });
+    const res = await file.text();
+    if (!res.ok) {
+      return null;
+    }
+    return res.data;
+  } catch {
+    return null;
+  }
+}
+
+function toLabelTokens(keys: string[]): TangledLabelToken[] {
+  return keys.map((key) => ({
+    $type: 'org.tangled.label.defs#labelToken',
+    key,
+  }));
+}
+
+function toTicketRecord(input: {
+  title: string;
+  body?: string;
+  tangledLabels: TangledLabelToken[];
+}): Record<string, unknown> {
+  const now = DateTime.utc().toISO();
+  const record: Record<string, unknown> = {
+    $type: 'org.tangled.track.ticket',
+    title: {
+      $type: 'org.tangled.markup.markdown#inline',
+      text: input.title,
+    },
+    state: 'open',
+    createdAt: now,
+    tangledLabels: input.tangledLabels,
+  };
+  if (input.body?.trim()) {
+    record.body = {
+      $type: 'org.tangled.markup.markdown',
+      text: input.body,
+    };
+  }
+  return record;
+}
+
+/**
+ * Create an issue ticket.
+ * Without labels, uses the high-level SDK; with labels, writes directly to
+ * the knot so `tangledLabels` are stored, then best-effort attests.
+ */
+export async function createIssueRecord(
+  repo: RepoHandle<any>,
+  title: string,
+  body: string,
+  labelKeys?: string[],
+): Promise<{ uri: string; cid: string; rkey: string }> {
+  requireAuthed();
+  if (!labelKeys || labelKeys.length === 0) {
+    const authedRepo = repo as RepoHandle<UserAuth>;
+    const draft: { title: string; body?: string } = { title };
+    if (body?.trim()) {
+      draft.body = body;
+    }
+    const res = await authedRepo.issues.create(draft);
+    if (res.ok) {
+      const handle = res.data;
+      return {
+        uri: handle.ref.uri,
+        cid: handle.ref.cid ?? '',
+        rkey: handle.rkey,
+      };
+    }
+    if (res.error.kind === 'unattested') {
+      await attestBestEffort(res.error.written);
+      return {
+        uri: res.error.written.uri,
+        cid: res.error.written.cid,
+        rkey: rkeyFromUri(res.error.written.uri),
+      };
+    }
+    throw new Error(
+      `Failed to create issue: ${res.error.message ?? res.error.kind}`,
+    );
+  }
+
+  const tangledLabels = toLabelTokens(labelKeys);
+  const ticket = toTicketRecord({ title, body, tangledLabels });
+  const created = await knotPost<{ uri: string; cid: string }>(
+    repo,
+    'com.atproto.repo.createRecord',
+    {
+      repo: repo.did,
+      collection: 'org.tangled.track.ticket',
+      record: ticket,
+    },
+  );
+  const rkey = rkeyFromUri(created.uri);
+  await attestBestEffort(created);
+
+  return { uri: created.uri, cid: created.cid, rkey };
+}
+
+/**
+ * Create a pull request via the high-level SDK.
+ */
+export async function createPullRecord(
+  repo: RepoHandle<any>,
+  targetBranch: string,
+  sourceBranch: string,
+  sourceHead: string,
+  base: string,
+  title: string,
+  body: string,
+): Promise<{ uri: string; cid: string; rkey: string }> {
+  requireAuthed();
+  const authedRepo = repo as RepoHandle<UserAuth>;
+  const draft = {
+    title,
+    ...(body?.trim() ? { body } : {}),
+    target: RefName.assert(targetBranch),
+    base: GitOid.assert(base),
+    head: GitOid.assert(sourceHead),
+    source: { kind: 'branch', branch: RefName.assert(sourceBranch) } as const,
+  };
+  const res = await authedRepo.pulls.create(draft);
+  if (res.ok) {
+    const handle = res.data;
+    return {
+      uri: handle.ref.uri,
+      cid: handle.ref.cid ?? '',
+      rkey: handle.rkey,
+    };
+  }
+  // If the ticket write landed but its attestation failed, the SDK returns
+  // `unattested` before submitting the patch. Best-effort attest the ticket,
+  // then submit the first patch round manually.
+  if (res.error.kind === 'unattested') {
+    await attestBestEffort(res.error.written);
+    const rkey = rkeyFromUri(res.error.written.uri);
+    let patch: { uri: string; cid: string };
+    try {
+      patch = await knotPost<{ uri: string; cid: string }>(
+        repo,
+        'org.tangled.review.submitPatch',
+        {
+          repo: repo.did,
+          patch: {
+            ticket: rkey,
+            base: { oid: base },
+            head: { oid: sourceHead },
+            sourceRepo: repo.did,
+            sourceBranch,
+          },
+        },
+      );
+    } catch (patchErr) {
+      try {
+        await knotPost(repo, 'com.atproto.repo.deleteRecord', {
+          repo: repo.did,
+          collection: 'org.tangled.track.ticket',
+          rkey,
+        });
+      } catch (deleteErr) {
+        logger.debug(
+          { err: deleteErr, rkey },
+          'Failed to delete orphaned ticket after patch failure',
+        );
+      }
+      throw patchErr;
+    }
+    await attestBestEffort(patch);
+    return {
+      uri: res.error.written.uri,
+      cid: res.error.written.cid,
+      rkey,
+    };
+  }
+  throw new Error(
+    `Failed to create pull request: ${res.error.message ?? res.error.kind}`,
+  );
+}
+
+async function getPullHandle(
+  repo: RepoHandle<any>,
+  prNumber: number,
+): Promise<any> {
+  const authedRepo = repo as RepoHandle<UserAuth>;
+  const res = await authedRepo.pulls.get(prNumber);
+  if (!res.ok) {
+    throw new Error(
+      `Could not find pull request #${prNumber}: ${(res.error as { message?: string }).message ?? res.error.kind}`,
+    );
+  }
+  return res.data;
+}
+
+async function getIssueHandle(
+  repo: RepoHandle<any>,
+  issueNumber: number,
+): Promise<any> {
+  const authedRepo = repo as RepoHandle<UserAuth>;
+  const res = await authedRepo.issues.get(issueNumber);
+  if (!res.ok) {
+    throw new Error(
+      `Could not find issue #${issueNumber}: ${(res.error as { message?: string }).message ?? res.error.kind}`,
+    );
+  }
+  return res.data;
+}
+
+/**
+ * Update a pull request ticket (title/body/state).
+ */
+export async function updatePullRecord(
+  repo: RepoHandle<any>,
+  prNumber: number,
+  updates: {
+    title?: string;
+    body?: string;
+    state?: 'open' | 'closed';
+  },
+): Promise<void> {
+  requireAuthed();
+  let handle = await getPullHandle(repo, prNumber);
+
+  const needsEdit = updates.title !== undefined || updates.body !== undefined;
+  if (needsEdit) {
+    for (let attempt = 0; ; attempt++) {
+      const input: { title?: string; body?: string } = {};
+      if (updates.title !== undefined) {
+        input.title = updates.title;
+      }
+      if (updates.body !== undefined) {
+        input.body = updates.body;
+      }
+      const res = await handle.edit(input);
+      if (res.ok) {
+        handle = res.data;
+        break;
+      }
+      if (res.error.kind === 'stale' && attempt === 0) {
+        logger.debug(
+          { prNumber },
+          'Pull request changed concurrently, retrying update',
+        );
+        handle = await getPullHandle(repo, prNumber);
+        continue;
+      }
+      if (res.error.kind === 'unattested') {
+        logger.debug(
+          { prNumber },
+          'Pull request update unattested, continuing best-effort',
+        );
+        await attestBestEffort(res.error.written as never);
+        handle = await getPullHandle(repo, prNumber);
+        break;
+      }
+      throw new Error(
+        `Failed to update pull request #${prNumber}: ${res.error.message ?? res.error.kind}`,
+      );
+    }
+  }
+
+  if (updates.state !== undefined) {
+    for (let attempt = 0; ; attempt++) {
+      const res = await handle.setState(updates.state);
+      if (res.ok) {
+        return;
+      }
+      if (res.error.kind === 'stale' && attempt === 0) {
+        logger.debug(
+          { prNumber },
+          'Pull request changed concurrently, retrying state update',
+        );
+        handle = await getPullHandle(repo, prNumber);
+        continue;
+      }
+      if (res.error.kind === 'unattested') {
+        logger.debug(
+          { prNumber },
+          'Pull request state update unattested, continuing best-effort',
+        );
+        await attestBestEffort(res.error.written as never);
+        return;
+      }
+      throw new Error(
+        `Failed to update pull request #${prNumber} state: ${res.error.message ?? res.error.kind}`,
+      );
+    }
+  }
+}
+
+/**
+ * Whether an rkey is a decimal integer ticket number usable with
+ * `@tangled-org/sdk`'s `issues.get(number)` (`String(number) === rkey`).
+ */
+function isNumericRkey(rkey: string): boolean {
+  const n = parseInt(rkey, 10);
+  return Number.isSafeInteger(n) && n > 0 && String(n) === rkey;
+}
+
+/**
+ * Update an issue ticket. When `labelKeys` is undefined and the rkey is a
+ * decimal integer, uses the high-level SDK; otherwise does a raw
+ * read-modify-write so legacy TID rkeys work and labels are preserved.
+ */
+export async function updateIssueRecord(
+  repo: RepoHandle<any>,
   rkey: string,
   updates: {
     title?: string;
     body?: string;
-    state?: 'open' | 'closed' | 'completed';
+    state?: 'open' | 'closed';
     labelKeys?: string[];
   },
 ): Promise<void> {
-  if (!pdsClient) {
-    throw new Error('Not authenticated');
+  requireAuthed();
+  if (updates.labelKeys === undefined && isNumericRkey(rkey)) {
+    const prNumber = parseInt(rkey, 10);
+    let handle = await getIssueHandle(repo, prNumber);
+    const needsEdit = updates.title !== undefined || updates.body !== undefined;
+    if (needsEdit) {
+      for (let attempt = 0; ; attempt++) {
+        const input: { title?: string; body?: string } = {};
+        if (updates.title !== undefined) {
+          input.title = updates.title;
+        }
+        if (updates.body !== undefined) {
+          input.body = updates.body;
+        }
+        const res = await handle.edit(input);
+        if (res.ok) {
+          handle = res.data;
+          break;
+        }
+        if (res.error.kind === 'stale' && attempt === 0) {
+          logger.debug({ rkey }, 'Issue changed concurrently, retrying update');
+          handle = await getIssueHandle(repo, prNumber);
+          continue;
+        }
+        if (res.error.kind === 'unattested') {
+          logger.debug(
+            { rkey },
+            'Issue update unattested, continuing best-effort',
+          );
+          await attestBestEffort(res.error.written as never);
+          handle = await getIssueHandle(repo, prNumber);
+          break;
+        }
+        throw new Error(
+          `Failed to update issue #${rkey}: ${res.error.message ?? res.error.kind}`,
+        );
+      }
+    }
+    if (updates.state !== undefined) {
+      for (let attempt = 0; ; attempt++) {
+        const res = await handle.setState(updates.state);
+        if (res.ok) {
+          return;
+        }
+        if (res.error.kind === 'stale' && attempt === 0) {
+          logger.debug(
+            { rkey },
+            'Issue changed concurrently, retrying state update',
+          );
+          handle = await getIssueHandle(repo, prNumber);
+          continue;
+        }
+        if (res.error.kind === 'unattested') {
+          logger.debug(
+            { rkey },
+            'Issue state update unattested, continuing best-effort',
+          );
+          await attestBestEffort(res.error.written as never);
+          return;
+        }
+        throw new Error(
+          `Failed to update issue #${rkey} state: ${res.error.message ?? res.error.kind}`,
+        );
+      }
+    }
+    return;
   }
+
   for (let attempt = 0; ; attempt++) {
-    const { record, cid } = await getTicketRecord(repoDid, knotUrl, rkey);
+    const current = await knotGetRecord(repo, 'org.tangled.track.ticket', rkey);
+    const record = { ...(current.value as Record<string, unknown>) };
 
     if (updates.title !== undefined) {
       record.title = {
@@ -568,118 +740,75 @@ async function updateTicketRecord(
     if (updates.labelKeys !== undefined) {
       record.tangledLabels = toLabelTokens(updates.labelKeys);
     }
+    for (const key of Object.keys(record)) {
+      if (key.startsWith('x-tngl-')) {
+        delete record[key];
+      }
+    }
 
     try {
-      const ref = await putTicketRecord(repoDid, knotUrl, rkey, record, cid);
-      await attest(ref.uri, ref.cid);
+      const ref = await knotPost<{ uri: string; cid: string }>(
+        repo,
+        'com.atproto.repo.putRecord',
+        {
+          repo: repo.did,
+          collection: 'org.tangled.track.ticket',
+          rkey,
+          record,
+          ...(current.cid ? { swapRecord: current.cid } : {}),
+        },
+      );
+      await attestBestEffort(ref);
       return;
     } catch (err) {
-      if (attempt > 0 || !isInvalidSwap(err)) {
-        throw err;
+      if (attempt === 0 && isInvalidSwap(err)) {
+        logger.debug(
+          { err, rkey },
+          'Ticket record changed concurrently, retrying update',
+        );
+        continue;
       }
-      logger.debug(
-        { err, rkey },
-        'Ticket record changed concurrently, retrying update',
-      );
+      throw err;
     }
   }
-}
-
-/**
- * Update a pull request ticket (title/body/state) with a single read-modify-write.
- */
-export async function updatePullRecord(
-  repoDid: string,
-  knotUrl: string,
-  rkey: string,
-  updates: {
-    title?: string;
-    body?: string;
-    state?: 'open' | 'closed' | 'completed';
-  },
-): Promise<void> {
-  await updateTicketRecord(repoDid, knotUrl, rkey, updates);
-}
-
-/**
- * Update an issue ticket (title/body/state/labels) with a single read-modify-write.
- */
-export async function updateIssueRecord(
-  repoDid: string,
-  knotUrl: string,
-  rkey: string,
-  updates: {
-    title?: string;
-    body?: string;
-    state?: 'open' | 'closed';
-    labelKeys?: string[];
-  },
-): Promise<void> {
-  await updateTicketRecord(repoDid, knotUrl, rkey, updates);
-}
-
-/**
- * List patch rounds for a ticket, oldest first.
- */
-async function listRounds(
-  repoDid: string,
-  knotUrl: string,
-  ticket: string,
-): Promise<OrgTangledReviewPatch.Main[]> {
-  const records = await knotListRecords(
-    knotUrl,
-    repoDid,
-    'org.tangled.review.patch',
-  );
-  const rounds: OrgTangledReviewPatch.Main[] = [];
-  for (const rec of records) {
-    const value = rec.value as OrgTangledReviewPatch.Main & {
-      ticket?: string;
-      createdAt?: string;
-    };
-    if (value?.ticket === ticket) {
-      rounds.push(value);
-    }
-  }
-  rounds.sort((a, b) =>
-    String((a as { createdAt?: string }).createdAt ?? '').localeCompare(
-      String((b as { createdAt?: string }).createdAt ?? ''),
-    ),
-  );
-  return rounds;
 }
 
 /**
  * Sync a pull request's latest round with the current source branch.
- *
- * Compares the latest round's head with the source branch head from the
- * index. Submits a new patch when they differ. Safe to call on every run.
  */
 export async function resubmitPull(
-  repoDid: string,
-  knotUrl: string,
-  appview: string,
+  repo: RepoHandle<any>,
   targetBranch: string,
   sourceBranch: string,
   rkey: string,
   dryRun = false,
 ): Promise<ResubmitPullResult> {
-  if (!dryRun && !pdsClient) {
-    throw new Error('Not authenticated');
+  const prNumber = ticketNumberToPrNumber(rkey);
+  if (!Number.isSafeInteger(prNumber) || prNumber <= 0) {
+    throw new Error(`Could not resolve pull request number for "${rkey}"`);
   }
-  // Cheap checks first: read the rounds and the source branch head, and
-  // return early when they already match. The merge base is only computed
-  // when a new round will actually be submitted, keeping the common
-  // no-change case to one knot read plus one index read.
-  const rounds = await listRounds(repoDid, knotUrl, rkey);
-  const latest = rounds.at(-1) as { head?: { oid?: string } } | undefined;
-  const sourceHead = await getBranchHead(repoDid, sourceBranch, appview);
+  const pullRes = await repo.pulls.get(prNumber);
+  if (!pullRes.ok) {
+    throw new Error(
+      `Could not find pull request #${rkey}: ${(pullRes.error as { message?: string }).message ?? pullRes.error.kind}`,
+    );
+  }
+  const patchesRes = await pullRes.data.patches();
+  if (!patchesRes.ok) {
+    throw new Error(
+      `Could not list patches for pull request #${rkey}: ${patchesRes.error.message ?? patchesRes.error.kind}`,
+    );
+  }
+  const rounds = patchesRes.data;
+  const latest = rounds.at(-1);
+  const sourceHead = await getBranchHead(repo, sourceBranch);
 
-  if (latest?.head?.oid === sourceHead) {
+  if (latest?.head === (sourceHead as never)) {
+    // Latest match implies at least one round exists.
     return {
       changed: false,
       resubmitted: false,
-      round: rounds.length ? rounds.length - 1 : null,
+      round: rounds.length - 1,
     };
   }
 
@@ -691,28 +820,25 @@ export async function resubmitPull(
     };
   }
 
-  const targetHead = await getBranchHead(repoDid, targetBranch, appview);
-  const base = await getMergeBase(repoDid, targetHead, sourceHead, appview);
+  requireAuthed();
+  const targetHead = await getBranchHead(repo, targetBranch);
+  const base = await getMergeBase(repo, targetHead, sourceHead);
 
-  // submitPatch creates a new immutable record without a compare-and-swap
-  // precondition, so there is nothing to retry on: concurrent submissions
-  // simply append another round.
   const patch = await knotPost<{ uri: string; cid: string }>(
-    repoDid,
-    knotUrl,
+    repo,
     'org.tangled.review.submitPatch',
     {
-      repo: repoDid,
+      repo: repo.did,
       patch: {
         ticket: rkey,
         base: { oid: base },
         head: { oid: sourceHead },
-        sourceRepo: repoDid,
+        sourceRepo: repo.did,
         sourceBranch,
       },
     },
   );
-  await attest(patch.uri, patch.cid);
+  await attestBestEffort(patch);
   return { changed: true, resubmitted: true, round: rounds.length };
 }
 
@@ -726,83 +852,29 @@ function mapTicketState(state: unknown): TangledPullStatus {
   return 'open';
 }
 
-/**
- * Set the state of a pull request ticket (open/closed/completed).
- */
-export async function setPullState(
-  repoDid: string,
-  knotUrl: string,
-  rkey: string,
-  state: 'open' | 'closed' | 'completed',
-): Promise<void> {
-  for (let attempt = 0; ; attempt++) {
-    const { record, cid } = await getTicketRecord(repoDid, knotUrl, rkey);
-    record.state = state;
-    try {
-      const ref = await putTicketRecord(repoDid, knotUrl, rkey, record, cid);
-      await attest(ref.uri, ref.cid);
-      return;
-    } catch (err) {
-      if (attempt > 0 || !isInvalidSwap(err)) {
-        throw err;
-      }
-      logger.debug({ err, rkey }, 'Ticket changed concurrently, retrying');
-    }
+function mapIssueState(state: unknown): TangledIssueStatus {
+  if (state === 'closed' || state === 'completed') {
+    return 'closed';
   }
+  return 'open';
 }
 
 /**
- * List all pull requests (tickets with `targetBranch`) for a repository.
- *
- * Reads the ticket list from the index and patch rounds from the knot,
- * so every author's PRs are included.
+ * List all pull requests for a repository.
+ * Reads pulls via the high-level SDK and bulk-fetches all patch records once.
  */
 export async function listPullRecords(
-  repoDid: string,
-  knotUrl: string,
-  appview: string,
+  repo: RepoHandle<any>,
 ): Promise<TangledPull[]> {
-  const items: {
-    uri: string;
-    cid?: string;
-    value: unknown;
-    state?: string;
-  }[] = [];
-  let cursor: string | undefined;
-
-  do {
-    const query = getQueryString({
-      subject: repoDid,
-      limit: 100,
-      ...(cursor ? { cursor } : {}),
-    });
-    const url = `${ensureTrailingSlash(appview)}xrpc/org.tangled.repo.listPulls?${query}`;
-    const res = await tangledHttp.getJsonUnchecked<{
-      items: {
-        uri: string;
-        cid?: string;
-        value: unknown;
-        state?: string;
-      }[];
-      cursor?: string;
-    }>(url);
-    items.push(...res.body.items);
-    cursor = res.body.cursor;
-  } while (cursor);
-
-  // Fetch all patches once, grouped by ticket.
-  const patchRecords = await knotListRecords(
-    knotUrl,
-    repoDid,
+  const client = activeClient();
+  const byTicket = new Map<string, TangledPatch[]>();
+  for await (const rec of client.records(
+    repo.did,
     'org.tangled.review.patch',
-  );
-  const byTicket = new Map<string, OrgTangledReviewPatch.Main[]>();
-  for (const rec of patchRecords) {
-    const value = rec.value as OrgTangledReviewPatch.Main & {
-      ticket?: string;
-    };
+  )) {
+    const value = rec.value as unknown as TangledPatch & { ticket?: string };
     const ticket = value?.ticket;
-    if (!ticket) {
+    if (!isString(ticket) || ticket.length === 0) {
       continue;
     }
     const list = coerceArray(byTicket.get(ticket));
@@ -818,87 +890,79 @@ export async function listPullRecords(
   }
 
   const pulls: TangledPull[] = [];
-  for (const item of items) {
-    const rkey = rkeyFromUri(item.uri);
-    const record = item.value as OrgTangledTrackTicket.Main & {
-      targetBranch?: string;
-      state?: string;
-    };
-    // Issues have no targetBranch; only pull requests are relevant.
-    if (!record?.targetBranch) {
-      continue;
+  for await (const handle of repo.pulls.list()) {
+    const rkey = handle.rkey;
+    const rounds = coerceArray(byTicket.get(rkey));
+    let state: string;
+    if (handle.state === 'merged') {
+      state = 'completed';
+    } else if (handle.state === 'closed') {
+      state = 'closed';
+    } else {
+      state = 'open';
     }
+    const record = {
+      $type: 'org.tangled.track.ticket',
+      title: {
+        $type: 'org.tangled.markup.markdown#inline',
+        text: handle.title,
+      },
+      ...(handle.body?.trim()
+        ? {
+            body: {
+              $type: 'org.tangled.markup.markdown',
+              text: handle.body,
+            },
+          }
+        : {}),
+      state,
+      targetBranch: handle.targetBranch,
+      createdAt: handle.createdAt,
+    } as unknown as import('./types.ts').TangledTicket;
     pulls.push({
-      uri: item.uri,
-      cid: item.cid ?? '',
+      uri: handle.ref.uri,
+      cid: handle.ref.cid ?? '',
       rkey,
-      record: record,
-      rounds: coerceArray(byTicket.get(rkey)),
-      status: mapTicketState(item.state ?? record.state),
+      record,
+      rounds,
+      status: mapTicketState(handle.state),
     });
   }
 
   return pulls;
 }
 
-function mapIssueState(state: unknown): TangledIssueStatus {
-  if (state === 'closed' || state === 'completed') {
-    return 'closed';
-  }
-  return 'open';
-}
-
 /**
- * List all issues (tickets without `targetBranch`) for a repository.
+ * List all issues for a repository.
  */
 export async function listIssueRecords(
-  repoDid: string,
-  appview: string,
+  repo: RepoHandle<any>,
 ): Promise<TangledIssue[]> {
-  const items: {
-    uri: string;
-    cid?: string;
-    value: unknown;
-    state?: string;
-  }[] = [];
-  let cursor: string | undefined;
-
-  do {
-    const query = getQueryString({
-      subject: repoDid,
-      limit: 100,
-      ...(cursor ? { cursor } : {}),
-    });
-    const url = `${ensureTrailingSlash(appview)}xrpc/org.tangled.repo.listIssues?${query}`;
-    const res = await tangledHttp.getJsonUnchecked<{
-      items?: {
-        uri: string;
-        cid?: string;
-        value: unknown;
-        state?: string;
-      }[];
-      cursor?: string;
-    }>(url);
-    items.push(...coerceArray(res.body.items));
-    cursor = res.body.cursor;
-  } while (cursor);
-
   const issues: TangledIssue[] = [];
-  for (const item of items) {
-    const rkey = rkeyFromUri(item.uri);
-    const record = item.value as OrgTangledTrackTicket.Main & {
-      targetBranch?: string;
-      state?: string;
-    };
-    if (!record || record.targetBranch) {
-      continue;
-    }
+  for await (const handle of repo.issues.list()) {
+    const record = {
+      $type: 'org.tangled.track.ticket',
+      title: {
+        $type: 'org.tangled.markup.markdown#inline',
+        text: handle.title,
+      },
+      ...(handle.body?.trim()
+        ? {
+            body: {
+              $type: 'org.tangled.markup.markdown',
+              text: handle.body,
+            },
+          }
+        : {}),
+      state: handle.state,
+      createdAt: handle.createdAt,
+    } as unknown as import('./types.ts').TangledTicket;
     issues.push({
-      uri: item.uri,
-      cid: item.cid ?? '',
-      rkey,
+      uri: handle.ref.uri,
+      cid: handle.ref.cid ?? '',
+      rkey: handle.rkey,
       record,
-      status: mapIssueState(item.state ?? record.state),
+      status: mapIssueState(handle.state),
     });
   }
 
@@ -906,24 +970,36 @@ export async function listIssueRecords(
 }
 
 /**
- * Read a single issue ticket directly from the repository knot.
+ * Read a single issue ticket directly, preserving `tangledLabels`.
  */
 export async function getIssueRecord(
-  repoDid: string,
-  knotUrl: string,
+  repo: RepoHandle<any>,
   rkey: string,
 ): Promise<TangledIssue | null> {
   try {
-    const { record, cid, uri } = await getTicketRecord(repoDid, knotUrl, rkey);
-    if (!record || record.targetBranch) {
+    const client = activeClient();
+    const uri = AtUri.of(
+      repo.did,
+      'org.tangled.track.ticket',
+      Rkey.assert(rkey),
+    );
+    const res = await client.record(uri);
+    if (!res.ok) {
+      return null;
+    }
+    const value = res.data.value as Record<string, unknown> & {
+      targetBranch?: string;
+      state?: string;
+    };
+    if (!value || value.targetBranch) {
       return null;
     }
     return {
-      uri,
-      cid: cid ?? '',
+      uri: res.data.uri,
+      cid: res.data.cid ?? '',
       rkey,
-      record: record as OrgTangledTrackTicket.Main,
-      status: mapIssueState(record.state),
+      record: value as import('./types.ts').TangledTicket,
+      status: mapIssueState(value.state),
     };
   } catch (err) {
     logger.debug({ err, rkey }, 'Failed to read issue record');
@@ -936,29 +1012,37 @@ export async function getIssueRecord(
  * AT-URI to display name.
  */
 export async function listLabelDefinitions(
-  appview: string,
-  repoDid: string,
+  repo: RepoHandle<any>,
 ): Promise<Map<string, string>> {
   const definitions = new Map<string, string>();
   let cursor: string | undefined;
+  const client = activeClient();
 
   do {
-    const query = getQueryString({
-      subject: repoDid,
-      limit: 100,
-      ...(cursor ? { cursor } : {}),
-    });
-    const url = `${ensureTrailingSlash(appview)}xrpc/org.tangled.label.listDefinitions?${query}`;
-    const res = await tangledHttp.getJsonUnchecked<{
-      items: { uri: string; value: { name?: string } }[];
-      cursor?: string;
-    }>(url);
-    for (const item of res.body.items) {
+    const res = await (client.raw.bobbin as any).get(
+      'org.tangled.label.listDefinitions',
+      {
+        params: {
+          subject: repo.did,
+          limit: 100,
+          ...(cursor ? { cursor } : {}),
+        },
+      },
+    );
+    if (!res.ok) {
+      throw new Error(
+        `Failed to list label definitions: ${(res.data as { message?: string })?.message ?? res.status}`,
+      );
+    }
+    for (const item of coerceArray(
+      (res.data as { items?: { uri: string; value?: { name?: string } }[] })
+        ?.items,
+    )) {
       if (item.value?.name) {
         definitions.set(item.uri, item.value.name);
       }
     }
-    cursor = res.body.cursor;
+    cursor = (res.data as { cursor?: string })?.cursor;
   } while (cursor);
 
   return definitions;
@@ -966,18 +1050,16 @@ export async function listLabelDefinitions(
 
 /**
  * Resolve label display names to existing repository label definition rkeys.
- * Unmatched labels are logged and skipped.
  */
 export async function resolveLabelKeys(
-  appview: string,
-  repoDid: string,
+  repo: RepoHandle<any>,
   labelNames: string[],
 ): Promise<string[]> {
   if (labelNames.length === 0) {
     return [];
   }
 
-  const definitions = await listLabelDefinitions(appview, repoDid);
+  const definitions = await listLabelDefinitions(repo);
   const byName = new Map<string, string>();
   for (const [uri, name] of definitions) {
     if (!byName.has(name)) {
@@ -1003,35 +1085,29 @@ export async function resolveLabelKeys(
 
 /**
  * Compute the labels currently applied to a pull request.
- *
- * Labels are stored on the ticket itself (`tangledLabels`), with
- * definitions owned by the repository.
  */
 export async function getLabels(
-  appview: string,
-  repoDid: string,
+  repo: RepoHandle<any>,
   ticketUri: string,
 ): Promise<TangledLabel[]> {
-  const query = getQueryString({ uri: ticketUri });
-  const url = `${ensureTrailingSlash(appview)}xrpc/org.tangled.track.getTicketView?${query}`;
-  let view: { tangledLabels?: { key: string }[] };
-  try {
-    const res = await tangledHttp.getJsonUnchecked<{
-      tangledLabels?: { key: string }[];
-    }>(url);
-    view = res.body;
-  } catch (err) {
-    logger.debug({ err, ticketUri }, 'Failed to read ticket view for labels');
+  const client = activeClient();
+  const res = await (client.raw.bobbin as any).get(
+    'org.tangled.track.getTicketView',
+    { params: { uri: ticketUri } as never },
+  );
+  if (!res.ok) {
+    logger.debug({ ticketUri }, 'Failed to read ticket view for labels');
     return [];
   }
 
-  const tokens = coerceArray(view.tangledLabels);
+  const tokens = coerceArray(
+    (res.data as { tangledLabels?: { key: string }[] }).tangledLabels,
+  );
   if (tokens.length === 0) {
     return [];
   }
 
-  const definitions = await listLabelDefinitions(appview, repoDid);
-  // Index definitions by rkey for lookup from label tokens.
+  const definitions = await listLabelDefinitions(repo);
   const byRkey = new Map<string, { uri: string; name: string }>();
   for (const [uri, name] of definitions) {
     byRkey.set(rkeyFromUri(uri), { uri, name });
@@ -1052,13 +1128,12 @@ export async function getLabels(
  * Remove a label from a ticket by display name.
  */
 export async function removeLabel(
-  repoDid: string,
-  knotUrl: string,
-  appview: string,
+  repo: RepoHandle<any>,
   rkey: string,
   labelName: string,
 ): Promise<boolean> {
-  const definitions = await listLabelDefinitions(appview, repoDid);
+  requireAuthed();
+  const definitions = await listLabelDefinitions(repo);
   const matchingRkeys = new Set<string>();
   for (const [uri, name] of definitions) {
     if (name === labelName) {
@@ -1070,304 +1145,175 @@ export async function removeLabel(
   }
 
   for (let attempt = 0; ; attempt++) {
-    const { record, cid } = await getTicketRecord(repoDid, knotUrl, rkey);
-    const current = Array.isArray(record.tangledLabels)
-      ? (record.tangledLabels as { key: string }[])
+    const current = await knotGetRecord(repo, 'org.tangled.track.ticket', rkey);
+    const record = current.value as Record<string, unknown> & {
+      tangledLabels?: { key: string }[];
+    };
+    const existing = Array.isArray(record.tangledLabels)
+      ? record.tangledLabels
       : [];
-    const filtered = current.filter((token) => !matchingRkeys.has(token.key));
-    if (filtered.length === current.length) {
+    const filtered = existing.filter((token) => !matchingRkeys.has(token.key));
+    if (filtered.length === existing.length) {
       return false;
     }
     record.tangledLabels = filtered;
     try {
-      const ref = await putTicketRecord(repoDid, knotUrl, rkey, record, cid);
-      await attest(ref.uri, ref.cid);
+      const ref = await knotPost<{ uri: string; cid: string }>(
+        repo,
+        'com.atproto.repo.putRecord',
+        {
+          repo: repo.did,
+          collection: 'org.tangled.track.ticket',
+          rkey,
+          record: Object.fromEntries(
+            Object.entries(record).filter(
+              ([key]) => !key.startsWith('x-tngl-'),
+            ),
+          ),
+          ...(current.cid ? { swapRecord: current.cid } : {}),
+        },
+      );
+      await attestBestEffort(ref);
       return true;
     } catch (err) {
-      if (attempt > 0 || !isInvalidSwap(err)) {
-        throw err;
+      if (attempt === 0 && isInvalidSwap(err)) {
+        logger.debug({ err, rkey }, 'Ticket changed concurrently, retrying');
+        continue;
       }
-      logger.debug({ err, rkey }, 'Ticket changed concurrently, retrying');
+      throw err;
     }
   }
 }
 
 /**
- * Merge a pull request via the index, the way the web app's
- * "Rebase & merge" does, then mark the ticket completed.
+ * Merge a pull request via the index, then mark the ticket completed.
  */
 export async function mergePull(
-  repoDid: string,
-  knotUrl: string,
-  knotHost: string,
-  appview: string,
+  repo: RepoHandle<any>,
   targetBranch: string,
   rkey: string,
 ): Promise<void> {
-  const rounds = await listRounds(repoDid, knotUrl, rkey);
-  const latest = rounds.at(-1) as
-    | {
-        head?: { oid?: string };
-        source?: { repo?: string };
-      }
-    | undefined;
-  const head = latest?.head?.oid;
+  requireAuthed();
+  const prNumber = ticketNumberToPrNumber(rkey);
+  if (!Number.isSafeInteger(prNumber) || prNumber <= 0) {
+    throw new Error(`Could not resolve pull request number for "${rkey}"`);
+  }
+  const pullRes = await (repo as RepoHandle<UserAuth>).pulls.get(prNumber);
+  if (!pullRes.ok) {
+    throw new Error(
+      `Could not find pull request #${rkey}: ${(pullRes.error as { message?: string }).message ?? pullRes.error.kind}`,
+    );
+  }
+  const patchesRes = await pullRes.data.patches();
+  if (!patchesRes.ok) {
+    throw new Error(
+      `Could not list patches for pull request #${rkey}: ${patchesRes.error.message ?? patchesRes.error.kind}`,
+    );
+  }
+  const latest = patchesRes.data.at(-1);
+  const head = latest?.head;
   if (!head) {
     throw new Error(`Pull request #${rkey} has no patch to merge`);
   }
-  if (latest?.source?.repo && latest.source.repo !== repoDid) {
+  if (latest?.source && latest.source.repo !== repo.did) {
     throw new Error(
       `Pull request #${rkey} comes from another repo; merges are same-repo only`,
     );
   }
 
-  const targetHead = await getBranchHead(repoDid, targetBranch, appview);
+  const targetHead = await getBranchHead(repo, targetBranch);
 
   const serviceAuthToken = await getServiceAuth(
-    didWebFromKnotHost(knotHost),
+    didWebFor(repo.knot.origin),
     'org.tangled.git.receivePack',
   );
 
-  const url = `${ensureTrailingSlash(appview)}xrpc/sh.tangled.git.mergeCommit`;
-  await tangledHttp.postJson(url, {
-    body: {
-      target: {
-        $type: 'sh.tangled.git.mergeCommit#target',
-        repo: repoDid,
-        branch: targetBranch,
-        commit: targetHead,
+  const client = activeClient();
+  const mergeRes = await (client.raw.bobbin as any).post(
+    'sh.tangled.git.mergeCommit',
+    {
+      input: {
+        target: {
+          $type: 'sh.tangled.git.mergeCommit#target',
+          repo: repo.did,
+          branch: targetBranch,
+          commit: targetHead,
+        },
+        source: {
+          $type: 'sh.tangled.git.mergeCommit#source',
+          repo: repo.did,
+          commit: head,
+        },
+        style: 'rebase',
       },
-      source: {
-        $type: 'sh.tangled.git.mergeCommit#source',
-        repo: repoDid,
-        commit: head,
+      headers: {
+        authorization: `Bearer ${serviceAuthToken}`,
       },
-      style: 'rebase',
     },
-    headers: {
-      Authorization: `Bearer ${serviceAuthToken}`,
-    },
-  });
-
-  await setPullState(repoDid, knotUrl, rkey, 'completed');
-}
-
-/**
- * Resolve an AT Protocol handle to a DID.
- */
-export async function resolveHandle(handle: string): Promise<string> {
-  const client = new Client({
-    handler: simpleFetchHandler({ service: 'https://public.api.bsky.app' }),
-  });
-
-  const result = await ok(
-    client.get('com.atproto.identity.resolveHandle', {
-      params: { handle: handle as any },
-    }),
   );
-  return result.did;
-}
-
-/**
- * Default service used when the owner's PDS cannot be determined.
- */
-const DEFAULT_SERVICE = 'https://public.api.bsky.app';
-
-/**
- * AT Protocol DID document, limited to the fields we need.
- */
-interface DidDocument {
-  service?: {
-    id?: string;
-    type?: string;
-    serviceEndpoint?: string;
-  }[];
-}
-
-/**
- * Fetch the DID document for a `did:plc:` or `did:web:` identifier.
- */
-async function resolveDidDocument(did: string): Promise<DidDocument | null> {
-  let url: string;
-  if (did.startsWith('did:plc:')) {
-    url = `https://plc.directory/${did}`;
-  } else if (did.startsWith('did:web:')) {
-    const parts = did
-      .slice('did:web:'.length)
-      .split(':')
-      .map((segment) => decodeURIComponent(segment));
-    const host = parts[0];
-    const path = parts.slice(1).join('/');
-    url = path
-      ? `https://${host}/${path}/did.json`
-      : `https://${host}/.well-known/did.json`;
-  } else {
-    return null;
+  if (!mergeRes.ok) {
+    throw new Error(
+      `Failed to merge pull request #${rkey}: ${(mergeRes.data as { message?: string })?.message ?? mergeRes.status}`,
+    );
   }
 
-  try {
-    const res = await tangledHttp.getJsonUnchecked<DidDocument>(url);
-    return res.body;
-  } catch (err) {
-    logger.debug({ err, did }, 'Failed to resolve DID document');
-    return null;
+  for (let attempt = 0; ; attempt++) {
+    const current = await knotGetRecord(repo, 'org.tangled.track.ticket', rkey);
+    const record = { ...(current.value as Record<string, unknown>) };
+    record.state = 'completed';
+    const clean = Object.fromEntries(
+      Object.entries(record).filter(([key]) => !key.startsWith('x-tngl-')),
+    );
+    try {
+      const ref = await knotPost<{ uri: string; cid: string }>(
+        repo,
+        'com.atproto.repo.putRecord',
+        {
+          repo: repo.did,
+          collection: 'org.tangled.track.ticket',
+          rkey,
+          record: clean,
+          ...(current.cid ? { swapRecord: current.cid } : {}),
+        },
+      );
+      await attestBestEffort(ref);
+      return;
+    } catch (err) {
+      if (attempt === 0 && isInvalidSwap(err)) {
+        logger.debug({ err, rkey }, 'Ticket changed concurrently, retrying');
+        continue;
+      }
+      throw err;
+    }
   }
 }
 
 /**
- * Resolve the PDS endpoint for a DID using its DID document.
- */
-export async function resolvePdsEndpoint(did: string): Promise<string> {
-  const doc = await resolveDidDocument(did);
-  const pds = doc?.service?.find((svc) => {
-    if (svc.type === 'AtprotoPersonalDataServer') {
-      return true;
-    }
-    return svc.id?.endsWith('#atproto_pds') ?? false;
-  });
-  return pds?.serviceEndpoint ?? DEFAULT_SERVICE;
-}
-
-/**
- * Resolve the Spindle service endpoint URL for a Spindle DID using its DID document.
- */
-export async function resolveSpindleEndpoint(
-  spindleDid: string,
-): Promise<string | null> {
-  const doc = await resolveDidDocument(spindleDid);
-  const spindle = doc?.service?.find((svc) => {
-    if (svc.type === 'TangledSpindle') {
-      return true;
-    }
-    return svc.id?.endsWith('#tangled_spindle') ?? false;
-  });
-  return spindle?.serviceEndpoint ?? null;
-}
-
-/**
- * Query CI pipelines for a repository commit from its configured Spindle.
+ * Query CI pipelines for a commit from its Spindle via the SDK.
  */
 export async function queryPipelines(
-  spindleUrl: string,
-  repoDid: string,
+  repo: RepoHandle<any>,
   commit: string,
-): Promise<TangledPipeline[]> {
-  const pipelines: TangledPipeline[] = [];
-  let cursor: string | undefined;
-
+): Promise<PipelineHandle[]> {
+  const pipelines: PipelineHandle[] = [];
   try {
-    do {
-      const query = getQueryString({
-        repo: repoDid,
-        commits: [commit],
-        limit: 250,
-        ...(cursor ? { cursor } : {}),
-      });
-      const url = `${ensureTrailingSlash(spindleUrl)}xrpc/org.tangled.ci.queryPipelines?${query}`;
-      const res = await tangledHttp.getJsonUnchecked<{
-        pipelines?: TangledPipeline[];
-        cursor?: string;
-      }>(url);
-      pipelines.push(...coerceArray(res.body?.pipelines));
-      cursor = res.body?.cursor;
-    } while (cursor);
+    for await (const pipeline of repo.ci.pipelines({
+      commits: [GitOid.assert(commit)],
+    })) {
+      pipelines.push(pipeline as PipelineHandle);
+    }
   } catch (err) {
-    if (isNotFound(err)) {
+    const kind = (err as { error?: { kind?: string } }).error?.kind;
+    if (kind === 'not-found') {
       logger.debug(
-        { err, repoDid, commit },
+        { err, commit },
         'Spindle reported repository not found when querying pipelines',
       );
       return [];
     }
     throw err;
   }
-
   return pipelines;
-}
-
-/**
- * Resolve the PDS endpoint that hosts an account, given its handle.
- */
-export async function resolvePdsForHandle(
-  handle: string,
-): Promise<{ did: string; pdsUrl: string }> {
-  const did = await resolveHandle(handle);
-  const pdsUrl = await resolvePdsEndpoint(did);
-  return { did, pdsUrl };
-}
-
-/**
- * Resolve a repository via the index.
- *
- * Uses `org.tangled.repo.getRepoByName` on the appview, which returns the
- * repo DID (as the record URI authority), the knot host, and the manifest.
- */
-export async function resolveRepoRef(
-  ownerDid: string,
-  repoName: string,
-  appview: string,
-): Promise<TangledRepoRef> {
-  const query = getQueryString({ owner: ownerDid, name: repoName });
-  const url = `${ensureTrailingSlash(appview)}xrpc/org.tangled.repo.getRepoByName?${query}`;
-  let body: {
-    uri: string;
-    knot?: string;
-    value?: { declaration?: { name?: string }; spindle?: string };
-    defaultBranch?: string;
-  };
-  try {
-    const res = await tangledHttp.getJsonUnchecked<{
-      uri: string;
-      knot?: string;
-      value?: { declaration?: { name?: string }; spindle?: string };
-      defaultBranch?: string;
-    }>(url);
-    body = res.body;
-  } catch (err) {
-    logger.debug({ err, ownerDid, repoName }, 'Failed to resolve repo');
-    const detail = err instanceof Error ? err.message : String(err);
-    throw new Error(
-      `Tangled repository "${repoName}" was not found for ${ownerDid}: ${detail}`,
-    );
-  }
-
-  if (!body?.uri) {
-    throw new Error(
-      `Tangled repository "${repoName}" was not found for ${ownerDid}`,
-    );
-  }
-
-  const repoDid = didFromAtUri(body.uri);
-  if (!repoDid) {
-    throw new Error(`Could not determine repo DID for "${repoName}"`);
-  }
-
-  let knot = body.knot;
-  let knotUrl = knot ? knotUrlFromHost(knot) : '';
-  if (!knot) {
-    // Fall back to the repo DID document, which names the knot as PDS.
-    const pdsUrl = await resolvePdsEndpoint(repoDid);
-    const parsed = parseUrl(pdsUrl);
-    knot = parsed?.host ?? '';
-    knotUrl = parsed ? `${parsed.protocol}//${parsed.host}` : '';
-  }
-
-  if (!knot) {
-    throw new Error(
-      `Could not determine knot host for repository "${repoName}"`,
-    );
-  }
-
-  const spindleDid = body.value?.spindle;
-
-  return {
-    knot,
-    knotUrl,
-    repoDid,
-    name: body.value?.declaration?.name ?? repoName,
-    defaultBranch: body.defaultBranch,
-    ...(spindleDid ? { spindleDid } : {}),
-  };
 }
 
 export function getBotDid(): string {
@@ -1379,8 +1325,9 @@ export function getBotHandle(): string {
 }
 
 export function resetHelper(): void {
-  session = null;
-  pdsClient = null;
+  publicClient = null;
+  authedClient = null;
   botDid = '';
   botHandle = '';
+  tangledHttp = new TangledHttp();
 }

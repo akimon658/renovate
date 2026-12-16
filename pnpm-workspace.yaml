@@ -57,8 +57,7 @@ minimumReleaseAgeExclude:
   - minimatch@11.0.1 || 11.0.10
   # Renovate security update: tar@8.0.2
   - tar@8.0.2
-  # Tangled support tracks fast-moving AT Protocol lexicons
-  - '@atcute/atproto'
-  - '@atcute/tangled'
+  # Tangled support tracks fast-moving AT Protocol lexicons and SDK releases
+  - '@tangled-org/sdk'
 
 provenance: true

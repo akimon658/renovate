@@ -8,7 +8,6 @@ import type {
   TangledIssue,
   TangledPipeline,
   TangledPull,
-  TangledRepoRef,
   TangledWorkflowRun,
 } from './types.ts';
 
@@ -19,6 +18,14 @@ const helperMock = vi.mocked(helper);
 
 const mockRkey = '92';
 const mockPrNumber = 92;
+
+const fakeRepoHandle: any = {
+  did: 'did:plc:repo123',
+  owner: 'did:plc:owner',
+  name: 'my-repo',
+  knot: { origin: 'knot.example.com' },
+  spindle: null,
+};
 
 function mockTicketRecord(overrides?: Record<string, unknown>): any {
   return {
@@ -97,6 +104,11 @@ describe('modules/platform/tangled/index', () => {
     GlobalConfig.reset();
 
     helperMock.getLabels.mockResolvedValue([]);
+    helperMock.getRepo.mockResolvedValue(fakeRepoHandle);
+    helperMock.getDefaultBranch.mockResolvedValue({
+      name: 'main',
+      hash: 'abc123',
+    });
 
     helperMock.resubmitPull.mockResolvedValue({
       changed: false,
@@ -104,15 +116,10 @@ describe('modules/platform/tangled/index', () => {
       round: 0,
     });
 
-    helperMock.resolvePdsForHandle.mockResolvedValue({
-      did: 'did:plc:bot123',
-      pdsUrl: 'https://pds.example.com',
-    });
-
+    helperMock.initClient.mockReturnValue(undefined);
     helperMock.createSession.mockResolvedValue({
       did: 'did:plc:bot123',
       handle: 'renovate-bot.bsky.social',
-      pdsUrl: 'https://pds.example.com',
     });
 
     await tangled.initPlatform({
@@ -122,21 +129,10 @@ describe('modules/platform/tangled/index', () => {
     });
   });
 
-  async function initFakeRepo(
-    repoRef?: Partial<TangledRepoRef>,
-    defaultBranch?: string,
-  ): Promise<void> {
-    helperMock.resolveHandle.mockResolvedValueOnce('did:plc:owner');
-    helperMock.resolveRepoRef.mockResolvedValueOnce({
-      knot: 'knot.example.com',
-      knotUrl: 'https://knot.example.com',
-      repoDid: 'did:plc:repo123',
-      name: 'my-repo',
-      defaultBranch: defaultBranch ?? 'main',
-      ...repoRef,
-    });
+  async function initFakeRepo(): Promise<void> {
+    helperMock.getRepo.mockResolvedValueOnce(fakeRepoHandle);
     helperMock.getDefaultBranch.mockResolvedValueOnce({
-      name: defaultBranch ?? 'main',
+      name: 'main',
       hash: 'abc123',
     });
 
@@ -223,6 +219,9 @@ describe('modules/platform/tangled/index', () => {
       });
 
       expect(result.endpoint).toBe('https://bobbin.example.com/');
+      expect(helperMock.initClient).toHaveBeenCalledWith(
+        'https://bobbin.example.com/',
+      );
     });
 
     it('should authenticate and return platform info', async () => {
@@ -237,21 +236,9 @@ describe('modules/platform/tangled/index', () => {
         renovateUsername: 'renovate-bot.bsky.social',
         gitAuthor: 'Renovate Bot <renovate@example.com>',
       });
-    });
-
-    it('should resolve the PDS from the handle', async () => {
-      const result = await tangled.initPlatform({
-        username: 'user',
-        password: 'pass',
-        gitAuthor: 'User <user@example.com>',
-      });
-
-      expect(helperMock.resolvePdsForHandle).toHaveBeenCalledWith('user');
-      expect(result.endpoint).toBe('https://api.tangled.org/');
       expect(helperMock.createSession).toHaveBeenCalledWith(
-        'https://pds.example.com',
-        'user',
-        'pass',
+        'renovate-bot.bsky.social',
+        'app-password',
       );
     });
 
@@ -276,30 +263,15 @@ describe('modules/platform/tangled/index', () => {
         }),
       ).rejects.toThrow('Authentication failure');
     });
-
-    it('should throw when the PDS cannot be resolved', async () => {
-      helperMock.resolvePdsForHandle.mockRejectedValueOnce(new Error('nope'));
-      await expect(
-        tangled.initPlatform({
-          username: 'user',
-          password: 'pass',
-          gitAuthor: 'User <user@example.com>',
-        }),
-      ).rejects.toThrow('Authentication failure');
-    });
   });
 
   describe('initRepo()', () => {
     it('should initialize a repo', async () => {
       await initFakeRepo();
 
-      expect(helperMock.resolveHandle).toHaveBeenCalledWith(
+      expect(helperMock.getRepo).toHaveBeenCalledWith(
         'owner.bsky.social',
-      );
-      expect(helperMock.resolveRepoRef).toHaveBeenCalledWith(
-        'did:plc:owner',
         'my-repo',
-        'https://api.tangled.org/',
       );
       expect(git.initRepo).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -310,14 +282,7 @@ describe('modules/platform/tangled/index', () => {
     });
 
     it('should return repo result', async () => {
-      helperMock.resolveHandle.mockResolvedValueOnce('did:plc:owner');
-      helperMock.resolveRepoRef.mockResolvedValueOnce({
-        knot: 'knot.example.com',
-        knotUrl: 'https://knot.example.com',
-        repoDid: 'did:plc:repo123',
-        name: 'my-repo',
-        defaultBranch: 'main',
-      });
+      helperMock.getRepo.mockResolvedValueOnce(fakeRepoHandle);
       helperMock.getDefaultBranch.mockResolvedValueOnce({
         name: 'main',
         hash: 'abc123',
@@ -338,40 +303,6 @@ describe('modules/platform/tangled/index', () => {
       await expect(
         tangled.initRepo({ repository: 'invalid-format' }),
       ).rejects.toThrow('Invalid Tangled repository format');
-    });
-
-    it('should use the default branch from repo resolution', async () => {
-      await initFakeRepo({}, 'develop');
-
-      expect(git.initRepo).toHaveBeenCalledWith(
-        expect.objectContaining({
-          defaultBranch: 'develop',
-        }),
-      );
-    });
-
-    it('should fall back to getDefaultBranch when missing', async () => {
-      helperMock.resolveHandle.mockResolvedValueOnce('did:plc:owner');
-      helperMock.resolveRepoRef.mockResolvedValueOnce({
-        knot: 'knot.example.com',
-        knotUrl: 'https://knot.example.com',
-        repoDid: 'did:plc:repo123',
-        name: 'my-repo',
-      });
-      helperMock.getDefaultBranch.mockResolvedValueOnce({
-        name: 'main',
-        hash: 'abc123',
-      });
-
-      const result = await tangled.initRepo({
-        repository: 'owner.bsky.social/my-repo',
-      });
-
-      expect(result.defaultBranch).toBe('main');
-      expect(helperMock.getDefaultBranch).toHaveBeenCalledWith(
-        'did:plc:repo123',
-        'https://api.tangled.org/',
-      );
     });
 
     it('should use the configured SSH host for git operations', async () => {
@@ -408,20 +339,6 @@ describe('modules/platform/tangled/index', () => {
         }),
       );
     });
-
-    it('should throw when the repo DID cannot be determined', async () => {
-      helperMock.resolveHandle.mockResolvedValueOnce('did:plc:owner');
-      helperMock.resolveRepoRef.mockResolvedValueOnce({
-        knot: 'knot.example.com',
-        knotUrl: 'https://knot.example.com',
-        repoDid: '',
-        name: 'my-repo',
-      });
-
-      await expect(
-        tangled.initRepo({ repository: 'owner.bsky.social/my-repo' }),
-      ).rejects.toThrow('Could not determine repo DID');
-    });
   });
 
   describe('getRepos()', () => {
@@ -434,15 +351,14 @@ describe('modules/platform/tangled/index', () => {
   describe('getRawFile()', () => {
     it('should fetch file content from the index', async () => {
       await initFakeRepo();
-      helperMock.getBlob.mockResolvedValueOnce('file content');
+      helperMock.getRawFile.mockResolvedValueOnce('file content');
 
       const result = await tangled.getRawFile('package.json');
       expect(result).toBe('file content');
-      expect(helperMock.getBlob).toHaveBeenCalledWith(
-        'did:plc:repo123',
-        'main',
+      expect(helperMock.getRawFile).toHaveBeenCalledWith(
+        fakeRepoHandle,
         'package.json',
-        'https://api.tangled.org/',
+        'main',
       );
     });
 
@@ -454,7 +370,7 @@ describe('modules/platform/tangled/index', () => {
 
     it('should use the provided branch or tag', async () => {
       await initFakeRepo();
-      helperMock.getBlob.mockResolvedValueOnce('file content');
+      helperMock.getRawFile.mockResolvedValueOnce('file content');
 
       const result = await tangled.getRawFile(
         'package.json',
@@ -462,11 +378,10 @@ describe('modules/platform/tangled/index', () => {
         'v1.0.0',
       );
       expect(result).toBe('file content');
-      expect(helperMock.getBlob).toHaveBeenCalledWith(
-        'did:plc:repo123',
-        'v1.0.0',
+      expect(helperMock.getRawFile).toHaveBeenCalledWith(
+        fakeRepoHandle,
         'package.json',
-        'https://api.tangled.org/',
+        'v1.0.0',
       );
     });
   });
@@ -474,7 +389,7 @@ describe('modules/platform/tangled/index', () => {
   describe('getJsonFile()', () => {
     it('should parse raw file content as JSON', async () => {
       await initFakeRepo();
-      helperMock.getBlob.mockResolvedValueOnce('{"foo":"bar"}');
+      helperMock.getRawFile.mockResolvedValueOnce('{"foo":"bar"}');
 
       const result = await tangled.getJsonFile('renovate.json');
       expect(result).toEqual({ foo: 'bar' });
@@ -492,7 +407,6 @@ describe('modules/platform/tangled/index', () => {
 
       expect(list1).toHaveLength(1);
       expect(list2).toHaveLength(1);
-      // Should only call once due to caching
       expect(helperMock.listPullRecords).toHaveBeenCalledTimes(1);
     });
 
@@ -528,8 +442,7 @@ describe('modules/platform/tangled/index', () => {
       const list = await tangled.getPrList();
       expect(list[0].labels).toEqual(['rebase']);
       expect(helperMock.getLabels).toHaveBeenCalledWith(
-        'https://api.tangled.org/',
-        'did:plc:repo123',
+        fakeRepoHandle,
         expect.stringContaining('org.tangled.track.ticket'),
       );
     });
@@ -679,19 +592,16 @@ describe('modules/platform/tangled/index', () => {
       expect(pr?.number).toBe(mockPrNumber);
 
       expect(helperMock.getBranchHead).toHaveBeenCalledWith(
-        'did:plc:repo123',
+        fakeRepoHandle,
         'renovate/foo-2.x',
-        'https://api.tangled.org/',
       );
       expect(helperMock.getMergeBase).toHaveBeenCalledWith(
-        'did:plc:repo123',
+        fakeRepoHandle,
         'a'.repeat(40),
         'b'.repeat(40),
-        'https://api.tangled.org/',
       );
       expect(helperMock.createPullRecord).toHaveBeenCalledWith(
-        'did:plc:repo123',
-        'https://knot.example.com',
+        fakeRepoHandle,
         'main',
         'renovate/foo-2.x',
         'b'.repeat(40),
@@ -728,7 +638,6 @@ describe('modules/platform/tangled/index', () => {
     it('should update title and body', async () => {
       await initFakeRepo();
       helperMock.listPullRecords.mockResolvedValueOnce([mockPull()]);
-      // Populate the cache
       await tangled.getPrList();
 
       await tangled.updatePr({
@@ -738,9 +647,8 @@ describe('modules/platform/tangled/index', () => {
       });
 
       expect(helperMock.updatePullRecord).toHaveBeenCalledWith(
-        'did:plc:repo123',
-        'https://knot.example.com',
-        mockRkey,
+        fakeRepoHandle,
+        mockPrNumber,
         {
           title: 'New title',
           body: 'New body',
@@ -760,15 +668,13 @@ describe('modules/platform/tangled/index', () => {
       });
 
       expect(helperMock.updatePullRecord).toHaveBeenCalledWith(
-        'did:plc:repo123',
-        'https://knot.example.com',
-        mockRkey,
+        fakeRepoHandle,
+        mockPrNumber,
         {
           title: 'title',
           state: 'closed',
         },
       );
-      expect(helperMock.setPullState).not.toHaveBeenCalled();
     });
 
     it('should warn when PR number is unknown', async () => {
@@ -796,9 +702,8 @@ describe('modules/platform/tangled/index', () => {
       });
 
       expect(helperMock.updatePullRecord).toHaveBeenCalledWith(
-        'did:plc:repo123',
-        'https://knot.example.com',
-        mockRkey,
+        fakeRepoHandle,
+        mockPrNumber,
         {
           body: 'New body',
         },
@@ -816,7 +721,6 @@ describe('modules/platform/tangled/index', () => {
       });
 
       expect(helperMock.updatePullRecord).not.toHaveBeenCalled();
-      expect(helperMock.setPullState).not.toHaveBeenCalled();
     });
   });
 
@@ -834,9 +738,7 @@ describe('modules/platform/tangled/index', () => {
       await tangled.refreshPr!(mockPrNumber);
 
       expect(helperMock.resubmitPull).toHaveBeenCalledWith(
-        'did:plc:repo123',
-        'https://knot.example.com',
-        'https://api.tangled.org/',
+        fakeRepoHandle,
         'main',
         'renovate/foo-2.x',
         mockRkey,
@@ -852,6 +754,21 @@ describe('modules/platform/tangled/index', () => {
       await tangled.refreshPr!(mockPrNumber);
 
       expect(helperMock.resubmitPull).toHaveBeenCalledTimes(1);
+    });
+
+    it('logs dry-run without invalidating cache', async () => {
+      await initFakeRepo();
+      helperMock.listPullRecords.mockResolvedValueOnce([mockPull()]);
+      await tangled.getPrList();
+      helperMock.resubmitPull.mockResolvedValueOnce({
+        changed: true,
+        resubmitted: false,
+        round: 0,
+      });
+
+      await tangled.refreshPr!(mockPrNumber);
+
+      expect(helperMock.listPullRecords).toHaveBeenCalledTimes(1);
     });
 
     it('skips PRs that are not open', async () => {
@@ -906,9 +823,7 @@ describe('modules/platform/tangled/index', () => {
       await tangled.refreshPr!(mockPrNumber);
 
       expect(helperMock.resubmitPull).toHaveBeenCalledWith(
-        'did:plc:repo123',
-        'https://knot.example.com',
-        'https://api.tangled.org/',
+        fakeRepoHandle,
         'main',
         'renovate/foo-2.x',
         mockRkey,
@@ -932,16 +847,13 @@ describe('modules/platform/tangled/index', () => {
       helperMock.listPullRecords.mockResolvedValueOnce([mockPull()]);
       await tangled.getPrList();
 
-      helperMock.mergePull.mockResolvedValueOnce();
+      helperMock.mergePull.mockResolvedValueOnce(undefined);
 
       const result = await tangled.mergePr({ id: mockPrNumber });
       expect(result).toBe(true);
 
       expect(helperMock.mergePull).toHaveBeenCalledWith(
-        'did:plc:repo123',
-        'https://knot.example.com',
-        'knot.example.com',
-        'https://api.tangled.org/',
+        fakeRepoHandle,
         'main',
         mockRkey,
       );
@@ -1012,7 +924,7 @@ describe('modules/platform/tangled/index', () => {
       expect(helperMock.removeLabel).not.toHaveBeenCalled();
     });
 
-    it('removes an applied label', async () => {
+    it('removes an applied label and invalidates the cache', async () => {
       await initFakeRepo();
       helperMock.listPullRecords.mockResolvedValueOnce([mockPull()]);
       helperMock.getLabels.mockResolvedValueOnce([
@@ -1023,18 +935,34 @@ describe('modules/platform/tangled/index', () => {
         },
       ]);
       await tangled.getPrList();
-
+      helperMock.listPullRecords.mockResolvedValueOnce([]);
       helperMock.removeLabel.mockResolvedValueOnce(true);
 
       await tangled.deleteLabel(mockPrNumber, 'rebase');
 
       expect(helperMock.removeLabel).toHaveBeenCalledWith(
-        'did:plc:repo123',
-        'https://knot.example.com',
-        'https://api.tangled.org/',
+        fakeRepoHandle,
         mockRkey,
         'rebase',
       );
+      // cache was invalidated, so the next getPrList re-fetches
+      await tangled.getPrList();
+      expect(helperMock.listPullRecords).toHaveBeenCalledTimes(2);
+    });
+
+    it('keeps the cache when removal reports false', async () => {
+      await initFakeRepo();
+      helperMock.listPullRecords.mockResolvedValueOnce([mockPull()]);
+      helperMock.getLabels.mockResolvedValueOnce([
+        { key: 'definition', value: '', name: 'rebase' },
+      ]);
+      await tangled.getPrList();
+      helperMock.removeLabel.mockResolvedValueOnce(false);
+
+      await tangled.deleteLabel(mockPrNumber, 'rebase');
+
+      await tangled.getPrList();
+      expect(helperMock.listPullRecords).toHaveBeenCalledTimes(1);
     });
 
     it('swallows label removal failures', async () => {
@@ -1061,17 +989,19 @@ describe('modules/platform/tangled/index', () => {
       workflows: {
         id: string;
         status: TangledWorkflowRun['status'];
-        name?: string;
+        name?: string | null;
       }[],
     ): TangledPipeline {
       return partial<TangledPipeline>({
-        id,
-        workflows: workflows.map((wf) => partial<TangledWorkflowRun>(wf)),
+        id: id as never,
+        workflows: workflows.map((wf) =>
+          partial<TangledWorkflowRun>(wf as never),
+        ) as never,
       });
     }
 
     it('throws REPOSITORY_CHANGED when branch commit is not found', async () => {
-      await initFakeRepo({ spindleDid: 'did:web:spindle.tangled.network' });
+      await initFakeRepo();
       git.getBranchCommit.mockReturnValueOnce(null);
 
       await expect(tangled.getBranchStatus('deleted', true)).rejects.toThrow(
@@ -1079,36 +1009,22 @@ describe('modules/platform/tangled/index', () => {
       );
     });
 
-    it('returns yellow when repository has no spindle configured', async () => {
+    it('returns yellow when there are no pipelines', async () => {
       await initFakeRepo();
       git.getBranchCommit.mockReturnValueOnce(commitSha);
+      helperMock.queryPipelines.mockResolvedValueOnce([]);
 
       const status = await tangled.getBranchStatus('renovate/foo-2.x', true);
 
       expect(status).toBe('yellow');
-      expect(helperMock.resolveSpindleEndpoint).not.toHaveBeenCalled();
-      expect(helperMock.queryPipelines).not.toHaveBeenCalled();
-    });
-
-    it('returns yellow and caches failure when spindle endpoint cannot be resolved', async () => {
-      await initFakeRepo({ spindleDid: 'did:web:broken.example.com' });
-      git.getBranchCommit.mockReturnValue(commitSha);
-      helperMock.resolveSpindleEndpoint.mockResolvedValueOnce(null);
-
-      const first = await tangled.getBranchStatus('renovate/foo-2.x', true);
-      const second = await tangled.getBranchStatus('renovate/foo-2.x', true);
-
-      expect(first).toBe('yellow');
-      expect(second).toBe('yellow');
-      expect(helperMock.resolveSpindleEndpoint).toHaveBeenCalledTimes(1);
-      expect(helperMock.queryPipelines).not.toHaveBeenCalled();
-    });
-
-    it('resolves spindle once, caches pipelines per commit, and refreshes when commit changes', async () => {
-      await initFakeRepo({ spindleDid: 'did:web:spindle.tangled.network' });
-      helperMock.resolveSpindleEndpoint.mockResolvedValueOnce(
-        'https://spindle.tangled.network',
+      expect(helperMock.queryPipelines).toHaveBeenCalledWith(
+        fakeRepoHandle,
+        commitSha,
       );
+    });
+
+    it('caches pipelines per commit and refreshes when commit changes', async () => {
+      await initFakeRepo();
       helperMock.queryPipelines
         .mockResolvedValueOnce([
           mockPipeline('p1', [{ id: 'test.yml', status: 'success' }]),
@@ -1128,21 +1044,15 @@ describe('modules/platform/tangled/index', () => {
       expect(first).toBe('green');
       expect(cached).toBe('green');
       expect(rebased).toBe('red');
-      expect(helperMock.resolveSpindleEndpoint).toHaveBeenCalledTimes(1);
-      expect(helperMock.resolveSpindleEndpoint).toHaveBeenCalledWith(
-        'did:web:spindle.tangled.network',
-      );
       expect(helperMock.queryPipelines).toHaveBeenCalledTimes(2);
       expect(helperMock.queryPipelines).toHaveBeenNthCalledWith(
         1,
-        'https://spindle.tangled.network',
-        'did:plc:repo123',
+        fakeRepoHandle,
         commitSha,
       );
       expect(helperMock.queryPipelines).toHaveBeenNthCalledWith(
         2,
-        'https://spindle.tangled.network',
-        'did:plc:repo123',
+        fakeRepoHandle,
         commitSha2,
       );
     });
@@ -1152,7 +1062,7 @@ describe('modules/platform/tangled/index', () => {
     const commitSha = fakeSha('tangled-check-1');
 
     it('returns null when context is empty or branch commit is missing', async () => {
-      await initFakeRepo({ spindleDid: 'did:web:spindle.tangled.network' });
+      await initFakeRepo();
       git.getBranchCommit.mockReturnValueOnce(null);
 
       await expect(
@@ -1164,30 +1074,18 @@ describe('modules/platform/tangled/index', () => {
       expect(helperMock.queryPipelines).not.toHaveBeenCalled();
     });
 
-    it('returns null when repository has no spindle configured', async () => {
-      await initFakeRepo();
-      git.getBranchCommit.mockReturnValueOnce(commitSha);
-
-      const status = await tangled.getBranchStatusCheck('branch', 'test.yml');
-
-      expect(status).toBeNull();
-    });
-
     it('returns workflow status by name or id and reuses commit pipeline cache', async () => {
-      await initFakeRepo({ spindleDid: 'did:web:spindle.tangled.network' });
-      helperMock.resolveSpindleEndpoint.mockResolvedValueOnce(
-        'https://spindle.tangled.network',
-      );
+      await initFakeRepo();
       helperMock.queryPipelines.mockResolvedValueOnce([
         partial<TangledPipeline>({
-          id: 'p1',
+          id: 'p1' as never,
           workflows: [
             partial<TangledWorkflowRun>({
               id: 'test.yml',
               name: 'CI Tests',
               status: 'running',
             }),
-          ],
+          ] as never,
         }),
       ]);
       git.getBranchCommit.mockReturnValue(commitSha);
@@ -1225,10 +1123,7 @@ describe('modules/platform/tangled/index', () => {
       ]);
       expect(second).toBe(first);
       expect(helperMock.listIssueRecords).toHaveBeenCalledTimes(1);
-      expect(helperMock.listIssueRecords).toHaveBeenCalledWith(
-        'did:plc:repo123',
-        'https://api.tangled.org/',
-      );
+      expect(helperMock.listIssueRecords).toHaveBeenCalledWith(fakeRepoHandle);
     });
   });
 
@@ -1263,13 +1158,12 @@ describe('modules/platform/tangled/index', () => {
       expect(cached).toHaveLength(1);
       expect(cached[0].number).toBe(99);
       expect(helperMock.getIssueRecord).toHaveBeenCalledWith(
-        'did:plc:repo123',
-        'https://knot.example.com',
+        fakeRepoHandle,
         '99',
       );
     });
 
-    it('bypasses cache when memCache is false and updates cached entry', async () => {
+    it('updates a cached entry in place', async () => {
       await initFakeRepo();
       helperMock.listIssueRecords.mockResolvedValueOnce([
         mockIssue({ rkey: '42' }, { body: { text: 'Old body' } }),
@@ -1306,6 +1200,19 @@ describe('modules/platform/tangled/index', () => {
 
       await expect(tangled.getIssue!(99, false)).resolves.toBeNull();
       await expect(tangled.getIssue!(100, false)).resolves.toBeNull();
+    });
+
+    it('upserts when the cached list is empty', async () => {
+      await initFakeRepo();
+      helperMock.listIssueRecords.mockResolvedValueOnce([]);
+      await tangled.getIssueList();
+      helperMock.getIssueRecord.mockResolvedValueOnce(
+        mockIssue({ rkey: '60' }),
+      );
+
+      const issue = await tangled.getIssue!(60);
+
+      expect(issue?.number).toBe(60);
     });
   });
 
@@ -1353,14 +1260,11 @@ describe('modules/platform/tangled/index', () => {
       const found = await tangled.findIssue('Dependency Dashboard');
 
       expect(result).toBe('created');
-      expect(helperMock.resolveLabelKeys).toHaveBeenCalledWith(
-        'https://api.tangled.org/',
-        'did:plc:repo123',
-        ['dependencies'],
-      );
+      expect(helperMock.resolveLabelKeys).toHaveBeenCalledWith(fakeRepoHandle, [
+        'dependencies',
+      ]);
       expect(helperMock.createIssueRecord).toHaveBeenCalledWith(
-        'did:plc:repo123',
-        'https://knot.example.com',
+        fakeRepoHandle,
         'Dependency Dashboard',
         'Initial body',
         ['deps'],
@@ -1414,6 +1318,20 @@ describe('modules/platform/tangled/index', () => {
       expect(helperMock.updateIssueRecord).not.toHaveBeenCalled();
     });
 
+    it('returns null when up to date without labels', async () => {
+      await initFakeRepo();
+      const existing = mockIssue({ rkey: '42', status: 'open' });
+      helperMock.listIssueRecords.mockResolvedValueOnce([existing]);
+      helperMock.getIssueRecord.mockResolvedValueOnce(existing);
+
+      const result = await tangled.ensureIssue({
+        title: 'Dependency Dashboard',
+        body: 'Dashboard body',
+      });
+
+      expect(result).toBeNull();
+    });
+
     it('updates an existing open issue when body or labels changed', async () => {
       await initFakeRepo();
       const existing = mockIssue(
@@ -1436,8 +1354,7 @@ describe('modules/platform/tangled/index', () => {
 
       expect(result).toBe('updated');
       expect(helperMock.updateIssueRecord).toHaveBeenCalledWith(
-        'did:plc:repo123',
-        'https://knot.example.com',
+        fakeRepoHandle,
         '42',
         {
           title: 'Dependency Dashboard',
@@ -1448,7 +1365,31 @@ describe('modules/platform/tangled/index', () => {
       );
     });
 
-    it('updates when label count differs', async () => {
+    it('updates when labels have the same size but differ', async () => {
+      await initFakeRepo();
+      const existing = mockIssue(
+        { rkey: '42', status: 'open' },
+        {
+          tangledLabels: [
+            { $type: 'org.tangled.label.defs#labelToken', key: 'a' },
+            { $type: 'org.tangled.label.defs#labelToken', key: 'b' },
+          ],
+        },
+      );
+      helperMock.listIssueRecords.mockResolvedValueOnce([existing]);
+      helperMock.resolveLabelKeys.mockResolvedValueOnce(['a', 'c']);
+      helperMock.getIssueRecord.mockResolvedValueOnce(existing);
+
+      const result = await tangled.ensureIssue({
+        title: 'Dependency Dashboard',
+        body: 'Dashboard body',
+        labels: ['x', 'y'],
+      });
+
+      expect(result).toBe('updated');
+    });
+
+    it('updates when label counts differ in size', async () => {
       await initFakeRepo();
       const existing = mockIssue({ rkey: '42', status: 'open' });
       helperMock.listIssueRecords.mockResolvedValueOnce([existing]);
@@ -1484,8 +1425,7 @@ describe('modules/platform/tangled/index', () => {
 
       expect(result).toBe('updated');
       expect(helperMock.updateIssueRecord).toHaveBeenCalledWith(
-        'did:plc:repo123',
-        'https://knot.example.com',
+        fakeRepoHandle,
         '7',
         {
           title: 'Dependency Dashboard',
@@ -1513,15 +1453,13 @@ describe('modules/platform/tangled/index', () => {
       expect(result).toBe('updated');
       expect(helperMock.updateIssueRecord).toHaveBeenNthCalledWith(
         1,
-        'did:plc:repo123',
-        'https://knot.example.com',
+        fakeRepoHandle,
         '41',
         { state: 'closed' },
       );
       expect(helperMock.updateIssueRecord).toHaveBeenNthCalledWith(
         2,
-        'did:plc:repo123',
-        'https://knot.example.com',
+        fakeRepoHandle,
         '42',
         {
           title: 'Dependency Dashboard',
@@ -1545,8 +1483,7 @@ describe('modules/platform/tangled/index', () => {
 
       expect(result).toBe('updated');
       expect(helperMock.updateIssueRecord).toHaveBeenCalledWith(
-        'did:plc:repo123',
-        'https://knot.example.com',
+        fakeRepoHandle,
         '42',
         {
           title: 'Dependency Dashboard',
@@ -1612,8 +1549,7 @@ describe('modules/platform/tangled/index', () => {
 
       expect(result).toBe('created');
       expect(helperMock.createIssueRecord).toHaveBeenCalledWith(
-        'did:plc:repo123',
-        'https://knot.example.com',
+        fakeRepoHandle,
         'Dependency Dashboard',
         'Fresh body',
         undefined,
@@ -1665,8 +1601,7 @@ describe('modules/platform/tangled/index', () => {
 
       expect(helperMock.updateIssueRecord).toHaveBeenCalledTimes(1);
       expect(helperMock.updateIssueRecord).toHaveBeenCalledWith(
-        'did:plc:repo123',
-        'https://knot.example.com',
+        fakeRepoHandle,
         '42',
         { state: 'closed' },
       );
@@ -1711,87 +1646,54 @@ describe('modules/platform/tangled/index', () => {
         tangled.ensureCommentRemoval({
           type: 'by-topic',
           number: 1,
-          topic: 'topic',
+          topic: 't',
         }),
       ).resolves.toBeUndefined();
     });
+  });
 
-    it('massageMarkdown removes the rebase checkbox', () => {
-      const body =
-        '**Rebasing**: Whenever PR becomes conflicted, or you tick the rebase/retry checkbox.\n\n---\n\n - [ ] <!-- rebase-check -->If you want to rebase/retry this PR, check this box\n\n';
+  describe('massageMarkdown()', () => {
+    it('rewrites rebase checkbox and links with repo', async () => {
+      await initFakeRepo();
 
-      const result = tangled.massageMarkdown(body);
+      const body = tangled.massageMarkdown(
+        'do this if you tick the rebase/retry checkbox\n\nchecking the rebase/retry box above\n\n---\n\n<!-- rebase-check -->foo\n\n[pr](../pull/1) [issue](../issues/2)',
+      );
 
-      expect(result).not.toContain('<!-- rebase-check -->');
-      expect(result).toContain('you add the _rebase_ label');
+      expect(body).toContain('_rebase_ label');
+      expect(body).toContain(
+        'https://tangled.org/owner.bsky.social/my-repo/pulls/1',
+      );
+      expect(body).not.toContain('rebase-check');
     });
 
-    it('massageMarkdown uses a custom rebase label', () => {
-      const result = tangled.massageMarkdown(
+    it('handles missing repository', async () => {
+      tangled.resetPlatform();
+      await tangled.initPlatform({
+        username: 'u',
+        password: 'p',
+        gitAuthor: 'U <u@e.com>',
+      });
+
+      const body = tangled.massageMarkdown('[pr](../pull/1)');
+
+      expect(body).toContain('../pulls/');
+    });
+
+    it('supports a custom rebase label', async () => {
+      await initFakeRepo();
+
+      const body = tangled.massageMarkdown(
         'you tick the rebase/retry checkbox',
         'retry',
       );
-      expect(result).toBe('you add the _retry_ label');
+
+      expect(body).toContain('_retry_ label');
     });
+  });
 
-    it('massageMarkdown rewrites the edited-PR notice', () => {
-      const result = tangled.massageMarkdown(
-        'checking the rebase/retry box above',
-      );
-      expect(result).toBe('adding the _rebase_ label');
-    });
-
-    it('massageMarkdown strips Dependency Dashboard checkboxes and instructions', () => {
-      const body = [
-        'The following updates have all been created. To force a retry/rebase of any, click on a checkbox below.',
-        '',
-        ' - [ ] <!-- rebase-branch=renovate/foo -->[Update foo](../pull/12)',
-        ' - [ ] <!-- rebase-all-open-prs -->**Click on this checkbox to rebase all open PRs at once**',
-      ].join('\n');
-
-      const result = tangled.massageMarkdown(body);
-
-      expect(result).toBe(
-        [
-          'The following updates have all been created.',
-          '',
-          ' - [Update foo](../pulls/12)',
-          '',
-        ].join('\n'),
-      );
-    });
-
-    it('massageMarkdown rewrites pull and issue links to full tangled.org URLs when repo is initialized', async () => {
-      await initFakeRepo();
-
-      const result = tangled.massageMarkdown(
-        'See [Update foo](../pull/12) and [Dependency Dashboard](../issues/42)',
-      );
-
-      expect(result).toBe(
-        'See [Update foo](https://tangled.org/owner.bsky.social/my-repo/pulls/12) and [Dependency Dashboard](https://tangled.org/owner.bsky.social/my-repo/issues/42)',
-      );
-    });
-
-    it('massageMarkdown uses custom tangledWebUrl for pull and issue links', async () => {
-      await tangled.initPlatform({
-        username: 'user',
-        password: 'pass',
-        gitAuthor: 'User <user@example.com>',
-        tangledWebUrl: 'https://tangled.example.com',
-      });
-      await initFakeRepo();
-
-      const result = tangled.massageMarkdown(
-        'See [Update foo](../pull/12) and [Dependency Dashboard](../issues/42)',
-      );
-
-      expect(result).toBe(
-        'See [Update foo](https://tangled.example.com/owner.bsky.social/my-repo/pulls/12) and [Dependency Dashboard](https://tangled.example.com/owner.bsky.social/my-repo/issues/42)',
-      );
-    });
-
-    it('maxBodyLength returns 50_000', () => {
+  describe('maxBodyLength()', () => {
+    it('returns the tangled limit', () => {
       expect(tangled.maxBodyLength()).toBe(50_000);
     });
   });

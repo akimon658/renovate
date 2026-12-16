@@ -14,6 +14,7 @@ import {
   mapWorkflowStatus,
   rkeyFromUri,
   ticketNumberToPrNumber,
+  ticketText,
   tidToNumber,
   toRenovateIssue,
   toRenovatePr,
@@ -124,6 +125,15 @@ describe('modules/platform/tangled/utils', () => {
 
     it('handles URI with trailing slash', () => {
       expect(rkeyFromUri('at://did:plc:abc123/collection/')).toBe('');
+    });
+  });
+
+  describe('ticketText', () => {
+    it('handles markdown objects with and without text', () => {
+      expect(ticketText('hello')).toBe('hello');
+      expect(ticketText({ text: 'hi' })).toBe('hi');
+      expect(ticketText({})).toBe('');
+      expect(ticketText(null)).toBe('');
     });
   });
 
@@ -344,8 +354,8 @@ describe('modules/platform/tangled/utils', () => {
       createdAt?: string,
     ): TangledPipeline {
       return partial<TangledPipeline>({
-        id,
-        workflows,
+        id: id as never,
+        workflows: workflows,
         ...(createdAt === undefined ? {} : { createdAt }),
       });
     }

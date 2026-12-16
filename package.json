@@ -147,10 +147,6 @@
     "pnpm": "^11.0.0"
   },
   "dependencies": {
-    "@atcute/atproto": "4.0.5",
-    "@atcute/client": "5.0.0",
-    "@atcute/password-session": "1.0.0",
-    "@atcute/tangled": "3.0.0",
     "@aws-sdk/client-codecommit": "3.1176.0",
     "@aws-sdk/client-ec2": "3.1176.0",
     "@aws-sdk/client-ecr": "3.1176.0",
@@ -190,6 +186,7 @@
     "@renovatebot/pgp": "2.0.7",
     "@renovatebot/ruby-semver": "6.0.0",
     "@sindresorhus/is": "8.1.0",
+    "@tangled-org/sdk": "0.0.2",
     "@yarnpkg/core": "4.9.3",
     "@yarnpkg/parsers": "3.1.0",
     "adm-zip": "0.6.1",
