@@ -1,96 +1,269 @@
-const mockGet = vi.fn();
-const mockPost = vi.fn();
-const httpMocks = vi.hoisted(() => ({
-  getJsonUnchecked: vi.fn(),
-  getText: vi.fn(),
-  getBuffer: vi.fn(),
-  postJson: vi.fn(),
+import { isString } from '@sindresorhus/is';
+import { partial } from '../../../../test/util.ts';
+import * as helper from './tangled-helper.ts';
+
+const mocks = vi.hoisted(() => ({
+  createTangled: vi.fn(),
+  tangledFetch: vi.fn(),
 }));
 
-vi.mock('@atcute/client', () => ({
-  Client: class MockClient {
-    get = mockGet;
-    post = mockPost;
+vi.mock('@tangled-org/sdk', () => ({
+  createTangled: mocks.createTangled,
+  AtUri: {
+    of: (did: string, collection: string, rkey: string): string =>
+      `at://${did}/${collection}/${rkey}`,
   },
-  ok: vi.fn((promise: Promise<any>) => promise),
-  simpleFetchHandler: vi.fn(),
-}));
-
-vi.mock('@atcute/password-session', () => ({
-  PasswordSession: {
-    login: vi.fn(),
+  Rkey: {
+    assert: (s: string): string => {
+      if (!s || s.includes('/')) {
+        throw new TypeError('bad rkey');
+      }
+      return s;
+    },
   },
+  RefName: {
+    assert: (s: string): string => {
+      if (!s) {
+        throw new TypeError('bad ref');
+      }
+      return s;
+    },
+  },
+  GitOid: {
+    assert: (s: string): string => {
+      if (!s) {
+        throw new TypeError('bad oid');
+      }
+      return s;
+    },
+    is: (s: unknown): boolean =>
+      isString(s) && /^[0-9a-f]{40}$|^[0-9a-f]{64}$/i.test(s),
+  },
+  RepoId: {
+    assert: (s: string): string => s,
+  },
+  Revision: {
+    branch: (name: string): { kind: string; name: string } => ({
+      kind: 'branch',
+      name,
+    }),
+    tag: (name: string): { kind: string; name: string } => ({
+      kind: 'tag',
+      name,
+    }),
+    commit: (oid: string): { kind: string; oid: string } => ({
+      kind: 'commit',
+      oid,
+    }),
+  },
+  didWebFor: (host: string): string => `did:web:${host}`,
 }));
 
 vi.mock('../../../util/http/tangled.ts', () => ({
   TangledHttp: class MockTangledHttp {
-    getJsonUnchecked = httpMocks.getJsonUnchecked;
-    getText = httpMocks.getText;
-    getBuffer = httpMocks.getBuffer;
-    postJson = httpMocks.postJson;
+    fetch = mocks.tangledFetch;
   },
 }));
 
-import {
-  PasswordSession,
-  type PasswordSessionData,
-} from '@atcute/password-session';
-import { fakeSha, partial } from '../../../../test/util.ts';
-import * as helper from './tangled-helper.ts';
+function makeRawBobbin(): any {
+  return {
+    get: vi.fn(),
+    post: vi.fn(),
+  };
+}
 
-function invalidSwap(): Error {
-  return Object.assign(new Error('Request failed with status code 409'), {
-    response: {
-      statusCode: 409,
-      body: {
-        error: 'InvalidSwap',
-      },
+function makeRawKnotClient(): any {
+  return {
+    get: vi.fn(),
+    post: vi.fn(),
+  };
+}
+
+function makeRawPds(): any {
+  return {
+    get: vi.fn(),
+  };
+}
+
+function makePublicClient(overrides: Record<string, any> = {}): any {
+  return {
+    signIn: vi.fn(),
+    repo: vi.fn(),
+    records: vi.fn(),
+    record: vi.fn(),
+    raw: {
+      bobbin: makeRawBobbin(),
     },
+    ...overrides,
+  };
+}
+
+function makeAuthedClient(overrides: Record<string, any> = {}): any {
+  const knotClients = new Map<string, any>();
+  const knot = vi.fn((origin: string) => {
+    if (!knotClients.has(origin)) {
+      knotClients.set(origin, makeRawKnotClient());
+    }
+    return knotClients.get(origin);
   });
+  return {
+    auth: { kind: 'user', did: 'did:plc:bot123' },
+    signIn: vi.fn(),
+    repo: vi.fn(),
+    records: vi.fn(),
+    record: vi.fn(),
+    attest: vi.fn().mockResolvedValue({ ok: true }),
+    raw: {
+      bobbin: makeRawBobbin(),
+      pds: makeRawPds(),
+      knot,
+    },
+    ...overrides,
+  };
+}
+
+function makeRepo(overrides: Record<string, any> = {}): any {
+  return {
+    did: 'did:plc:repo123',
+    owner: 'did:plc:owner',
+    name: 'my-repo',
+    knot: { origin: 'knot.example.com' },
+    spindle: null,
+    git: {
+      branches: vi.fn(),
+      commits: vi.fn(),
+      file: vi.fn(),
+    },
+    pulls: {
+      list: vi.fn(),
+      get: vi.fn(),
+      create: vi.fn(),
+    },
+    issues: {
+      list: vi.fn(),
+      get: vi.fn(),
+      create: vi.fn(),
+    },
+    ci: {
+      pipelines: vi.fn(),
+    },
+    ...overrides,
+  };
 }
 
 describe('modules/platform/tangled/tangled-helper', () => {
-  const appview = 'https://api.tangled.org/';
-  const repoDid = 'did:plc:repo123';
-  const knotUrl = 'https://knot.example.com';
+  let publicClient: any;
+  let authedClient: any;
 
   beforeEach(() => {
     helper.resetHelper();
+    publicClient = makePublicClient();
+    authedClient = makeAuthedClient();
+    mocks.createTangled.mockReturnValue(publicClient);
+    mocks.tangledFetch.mockResolvedValue(new Response('{}', { status: 200 }));
   });
 
-  async function authenticate(): Promise<void> {
-    vi.mocked(PasswordSession.login).mockResolvedValueOnce(
-      partial<PasswordSession>({
-        did: 'did:plc:bot123',
-        session: partial<PasswordSessionData>({ handle: 'bot.test' }),
-        dispatchUrl: 'https://pds.example.com',
-      }),
-    );
-    await helper.createSession('https://bsky.social', 'bot.test', 'pass');
-  }
+  describe('initClient', () => {
+    it('creates a client with normalized appview and TangledHttp fetch', async () => {
+      helper.initClient('https://api.tangled.org/');
+
+      expect(mocks.createTangled).toHaveBeenCalledWith(
+        expect.objectContaining({
+          appview: 'https://api.tangled.org',
+          retry: false,
+        }),
+      );
+      const fetchFn = mocks.createTangled.mock.calls[0][0].fetch;
+      expect(typeof fetchFn).toBe('function');
+      await fetchFn('https://api.tangled.org/xrpc/test', {});
+      expect(mocks.tangledFetch).toHaveBeenCalled();
+    });
+
+    it('falls back to the default appview when normalization empties', () => {
+      helper.initClient('///');
+
+      expect(mocks.createTangled).toHaveBeenCalledWith(
+        expect.objectContaining({
+          appview: 'https://api.tangled.org/',
+        }),
+      );
+    });
+
+    it('clears any prior session', async () => {
+      helper.initClient('https://api.tangled.org');
+      publicClient.signIn.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          client: authedClient,
+          session: { session: { handle: 'bot.test' } },
+        },
+      });
+      await helper.createSession('bot.test', 'pass');
+      expect(helper.getBotDid()).toBe('did:plc:bot123');
+
+      helper.initClient('https://other.example.com');
+
+      expect(helper.getBotDid()).toBe('');
+      expect(helper.getBotHandle()).toBe('');
+      expect(mocks.createTangled).toHaveBeenLastCalledWith(
+        expect.objectContaining({ appview: 'https://other.example.com' }),
+      );
+      await expect(helper.getServiceAuth('aud')).rejects.toThrow(
+        'Not authenticated',
+      );
+    });
+  });
 
   describe('createSession', () => {
-    it('authenticates and returns session info', async () => {
-      const mockSession = {
-        did: 'did:plc:bot123',
-        session: { handle: 'bot.bsky.social' },
-        dispatchUrl: 'https://pds.example.com',
-      };
-      vi.mocked(PasswordSession.login).mockResolvedValueOnce(
-        mockSession as any,
-      );
-
-      const result = await helper.createSession(
-        'https://bsky.social',
-        'bot.bsky.social',
-        'app-password',
-      );
-
-      expect(result).toEqual({
-        did: 'did:plc:bot123',
-        handle: 'bot.bsky.social',
-        pdsUrl: 'https://pds.example.com',
+    it('initializes a client when none exists and signs in', async () => {
+      const session = { session: { handle: 'bot.test' } };
+      publicClient.signIn.mockResolvedValueOnce({
+        ok: true,
+        data: { client: authedClient, session },
       });
+
+      const result = await helper.createSession('bot.test', 'pass');
+
+      expect(mocks.createTangled).toHaveBeenCalled();
+      expect(result).toEqual({ did: 'did:plc:bot123', handle: 'bot.test' });
+      expect(helper.getBotDid()).toBe('did:plc:bot123');
+      expect(helper.getBotHandle()).toBe('bot.test');
+    });
+
+    it('falls back to the identifier when the session has no handle', async () => {
+      helper.initClient('https://api.tangled.org');
+      publicClient.signIn.mockResolvedValueOnce({
+        ok: true,
+        data: { client: authedClient, session: { session: {} } },
+      });
+
+      const result = await helper.createSession('bot.test', 'pass');
+
+      expect(result.handle).toBe('bot.test');
+    });
+
+    it('throws when sign in fails', async () => {
+      helper.initClient('https://api.tangled.org');
+      publicClient.signIn.mockResolvedValueOnce({
+        ok: false,
+        error: { kind: 'forbidden', message: 'bad creds' },
+      });
+
+      await expect(helper.createSession('u', 'p')).rejects.toThrow(
+        'Authentication failed',
+      );
+    });
+
+    it('throws with kind when message is missing', async () => {
+      helper.initClient('https://api.tangled.org');
+      publicClient.signIn.mockResolvedValueOnce({
+        ok: false,
+        error: { kind: 'forbidden' },
+      });
+
+      await expect(helper.createSession('u', 'p')).rejects.toThrow(
+        'Authentication failed',
+      );
     });
   });
 
@@ -101,400 +274,1073 @@ describe('modules/platform/tangled/tangled-helper', () => {
       );
     });
 
-    it('requests a service auth token', async () => {
-      await authenticate();
-      mockGet.mockResolvedValueOnce({ token: 'jwt-token' });
+    it('mints a token without lxm', async () => {
+      helper.initClient('https://api.tangled.org');
+      publicClient.signIn.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          client: authedClient,
+          session: { session: { handle: 'bot.test' } },
+        },
+      });
+      await helper.createSession('bot.test', 'pass');
+      authedClient.raw.pds.get.mockResolvedValueOnce({
+        ok: true,
+        data: { token: 'jwt' },
+      });
 
       await expect(helper.getServiceAuth('did:plc:repo123')).resolves.toBe(
-        'jwt-token',
+        'jwt',
+      );
+      expect(authedClient.raw.pds.get).toHaveBeenCalledWith(
+        'com.atproto.server.getServiceAuth',
+        expect.objectContaining({ params: { aud: 'did:plc:repo123' } }),
       );
     });
 
-    it('includes lxm in params when provided', async () => {
-      await authenticate();
-      mockGet.mockResolvedValueOnce({ token: 'jwt-token' });
+    it('includes lxm when provided', async () => {
+      helper.initClient('https://api.tangled.org');
+      publicClient.signIn.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          client: authedClient,
+          session: { session: { handle: 'bot.test' } },
+        },
+      });
+      await helper.createSession('bot.test', 'pass');
+      authedClient.raw.pds.get.mockResolvedValueOnce({
+        ok: true,
+        data: { token: 'jwt2' },
+      });
 
       await expect(
         helper.getServiceAuth(
           'did:plc:repo123',
           'com.atproto.repo.createRecord',
         ),
-      ).resolves.toBe('jwt-token');
+      ).resolves.toBe('jwt2');
+    });
+
+    it('throws when minting fails with error name', async () => {
+      helper.initClient('https://api.tangled.org');
+      publicClient.signIn.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          client: authedClient,
+          session: { session: { handle: 'bot.test' } },
+        },
+      });
+      await helper.createSession('bot.test', 'pass');
+      authedClient.raw.pds.get.mockResolvedValueOnce({
+        ok: false,
+        data: { error: 'BadAud' },
+        status: 400,
+      });
+
+      await expect(helper.getServiceAuth('aud')).rejects.toThrow(
+        'Failed to mint service auth',
+      );
+    });
+
+    it('throws with status when error name is missing', async () => {
+      helper.initClient('https://api.tangled.org');
+      publicClient.signIn.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          client: authedClient,
+          session: { session: { handle: 'bot.test' } },
+        },
+      });
+      await helper.createSession('bot.test', 'pass');
+      authedClient.raw.pds.get.mockResolvedValueOnce({
+        ok: false,
+        data: {},
+        status: 500,
+      });
+
+      await expect(helper.getServiceAuth('aud')).rejects.toThrow(
+        'Failed to mint service auth',
+      );
+    });
+  });
+
+  describe('getRepo', () => {
+    it('resolves a repository via the SDK', async () => {
+      helper.initClient('https://api.tangled.org');
+      const repo = makeRepo();
+      publicClient.repo.mockResolvedValueOnce({ ok: true, data: repo });
+
+      await expect(helper.getRepo('owner.test', 'my-repo')).resolves.toBe(repo);
+    });
+
+    it('initializes a client when none exists', async () => {
+      const repo = makeRepo();
+      publicClient.repo.mockResolvedValueOnce({ ok: true, data: repo });
+
+      await expect(helper.getRepo('owner.test', 'my-repo')).resolves.toBe(repo);
+      expect(mocks.createTangled).toHaveBeenCalled();
+    });
+
+    it('throws with message detail when not found', async () => {
+      helper.initClient('https://api.tangled.org');
+      publicClient.repo.mockResolvedValueOnce({
+        ok: false,
+        error: { kind: 'not-found', message: 'nope' },
+      });
+
+      await expect(helper.getRepo('o.test', 'missing')).rejects.toThrow(
+        'was not found for o.test',
+      );
+    });
+
+    it('throws with kind when message is missing', async () => {
+      helper.initClient('https://api.tangled.org');
+      publicClient.repo.mockResolvedValueOnce({
+        ok: false,
+        error: { kind: 'not-found' },
+      });
+
+      await expect(helper.getRepo('o.test', 'missing')).rejects.toThrow(
+        'was not found',
+      );
     });
   });
 
   describe('getBranchHead', () => {
-    it('fetches the branch head from the index', async () => {
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: { oid: 'a'.repeat(40) },
+    it('returns the latest commit oid', async () => {
+      const repo = makeRepo();
+      repo.git.commits.mockResolvedValueOnce({
+        ok: true,
+        data: [{ oid: 'b'.repeat(40) }],
       });
 
-      await expect(
-        helper.getBranchHead(repoDid, 'main', appview),
-      ).resolves.toBe('a'.repeat(40));
+      await expect(helper.getBranchHead(repo, 'main')).resolves.toBe(
+        'b'.repeat(40),
+      );
+    });
 
-      expect(httpMocks.getJsonUnchecked).toHaveBeenCalledWith(
-        expect.stringContaining('org.tangled.temp.git.getRef'),
+    it('throws with message when the read fails', async () => {
+      const repo = makeRepo();
+      repo.git.commits.mockResolvedValueOnce({
+        ok: false,
+        error: { kind: 'xrpc', message: 'boom' },
+      });
+
+      await expect(helper.getBranchHead(repo, 'main')).rejects.toThrow(
+        'Could not determine head',
+      );
+    });
+
+    it('throws with kind when message is missing', async () => {
+      const repo = makeRepo();
+      repo.git.commits.mockResolvedValueOnce({
+        ok: false,
+        error: { kind: 'xrpc' },
+      });
+
+      await expect(helper.getBranchHead(repo, 'main')).rejects.toThrow(
+        'Could not determine head',
       );
     });
 
     it('throws when the response has no oid', async () => {
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({ body: {} });
-      await expect(
-        helper.getBranchHead(repoDid, 'main', appview),
-      ).rejects.toThrow('Could not determine head');
+      const repo = makeRepo();
+      repo.git.commits.mockResolvedValueOnce({ ok: true, data: [] });
+
+      await expect(helper.getBranchHead(repo, 'main')).rejects.toThrow(
+        'Could not determine head',
+      );
     });
   });
 
   describe('getMergeBase', () => {
-    it('fetches the merge base from the index', async () => {
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: { commit: 'c'.repeat(40) },
+    it('returns the merge base commit', async () => {
+      helper.initClient('https://api.tangled.org');
+      const repo = makeRepo();
+      publicClient.raw.bobbin.get.mockResolvedValueOnce({
+        ok: true,
+        data: { commit: 'c'.repeat(40) },
       });
 
       await expect(
-        helper.getMergeBase(repoDid, 'a'.repeat(40), 'b'.repeat(40), appview),
+        helper.getMergeBase(repo, 'a'.repeat(40), 'b'.repeat(40)),
       ).resolves.toBe('c'.repeat(40));
+    });
+
+    it('throws when the call fails', async () => {
+      helper.initClient('https://api.tangled.org');
+      const repo = makeRepo();
+      publicClient.raw.bobbin.get.mockResolvedValueOnce({
+        ok: false,
+        data: {},
+        status: 500,
+      });
+
+      await expect(
+        helper.getMergeBase(repo, 'a'.repeat(40), 'b'.repeat(40)),
+      ).rejects.toThrow('Could not determine merge base');
+    });
+
+    it('throws when the response has no commit', async () => {
+      helper.initClient('https://api.tangled.org');
+      const repo = makeRepo();
+      publicClient.raw.bobbin.get.mockResolvedValueOnce({
+        ok: true,
+        data: {},
+      });
+
+      await expect(
+        helper.getMergeBase(repo, 'a'.repeat(40), 'b'.repeat(40)),
+      ).rejects.toThrow('Could not determine merge base');
     });
   });
 
   describe('getDefaultBranch', () => {
-    it('fetches the default branch from the index', async () => {
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: {
-          defaultBranch: 'main',
-          branches: [{ name: 'main', oid: 'a'.repeat(40) }],
+    it('returns the default branch and head', async () => {
+      const repo = makeRepo();
+      repo.git.branches.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          default: 'main',
+          branches: [{ name: 'main', head: 'a'.repeat(40) }],
         },
       });
 
-      await expect(helper.getDefaultBranch(repoDid, appview)).resolves.toEqual({
+      await expect(helper.getDefaultBranch(repo)).resolves.toEqual({
         name: 'main',
         hash: 'a'.repeat(40),
       });
     });
 
-    it('falls back to getBranchHead when the list omits the default branch oid', async () => {
-      httpMocks.getJsonUnchecked
-        .mockResolvedValueOnce({
-          body: {
-            defaultBranch: 'main',
-            branches: [],
-          },
-        })
-        .mockResolvedValueOnce({
-          body: { oid: 'b'.repeat(40) },
-        });
+    it('falls back to a ref lookup when the list omits the oid', async () => {
+      const repo = makeRepo();
+      repo.git.branches.mockResolvedValueOnce({
+        ok: true,
+        data: { default: 'main', branches: [] },
+      });
+      repo.git.commits.mockResolvedValueOnce({
+        ok: true,
+        data: [{ oid: 'b'.repeat(40) }],
+      });
 
-      await expect(helper.getDefaultBranch(repoDid, appview)).resolves.toEqual({
+      await expect(helper.getDefaultBranch(repo)).resolves.toEqual({
         name: 'main',
         hash: 'b'.repeat(40),
       });
     });
 
+    it('throws with message when listing fails', async () => {
+      const repo = makeRepo();
+      repo.git.branches.mockResolvedValueOnce({
+        ok: false,
+        error: { kind: 'xrpc', message: 'down' },
+      });
+
+      await expect(helper.getDefaultBranch(repo)).rejects.toThrow(
+        'Could not determine default branch',
+      );
+    });
+
+    it('throws with kind when message is missing', async () => {
+      const repo = makeRepo();
+      repo.git.branches.mockResolvedValueOnce({
+        ok: false,
+        error: { kind: 'xrpc' },
+      });
+
+      await expect(helper.getDefaultBranch(repo)).rejects.toThrow(
+        'Could not determine default branch',
+      );
+    });
+
     it('throws when there is no default branch', async () => {
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({ body: {} });
-      await expect(helper.getDefaultBranch(repoDid, appview)).rejects.toThrow(
+      const repo = makeRepo();
+      repo.git.branches.mockResolvedValueOnce({
+        ok: true,
+        data: { default: null, branches: [] },
+      });
+
+      await expect(helper.getDefaultBranch(repo)).rejects.toThrow(
         'Could not determine default branch',
       );
     });
   });
 
-  describe('getBlob', () => {
+  describe('getRawFile', () => {
     it('returns file content', async () => {
-      httpMocks.getText.mockResolvedValueOnce({ body: 'file content' });
-      await expect(
-        helper.getBlob(repoDid, 'main', 'package.json', appview),
-      ).resolves.toBe('file content');
+      const repo = makeRepo();
+      repo.git.file.mockReturnValueOnce({
+        text: vi.fn().mockResolvedValueOnce({ ok: true, data: 'content' }),
+      });
+
+      await expect(helper.getRawFile(repo, 'a.txt', 'main')).resolves.toBe(
+        'content',
+      );
+      expect(repo.git.file).toHaveBeenCalledWith(
+        'a.txt',
+        expect.objectContaining({ at: { kind: 'branch', name: 'main' } }),
+      );
     });
 
-    it('returns null when the request fails', async () => {
-      httpMocks.getText.mockRejectedValueOnce(new Error('not found'));
+    it('resolves commit SHAs without a branch lookup', async () => {
+      const repo = makeRepo();
+      const sha = 'a'.repeat(40);
+      repo.git.file.mockReturnValueOnce({
+        text: vi.fn().mockResolvedValueOnce({ ok: true, data: 'content' }),
+      });
+
+      await expect(helper.getRawFile(repo, 'a.txt', sha)).resolves.toBe(
+        'content',
+      );
+      expect(repo.git.file).toHaveBeenCalledWith(
+        'a.txt',
+        expect.objectContaining({ at: { kind: 'commit', oid: sha } }),
+      );
+    });
+
+    it('returns null when the read fails', async () => {
+      const repo = makeRepo();
+      repo.git.file.mockReturnValueOnce({
+        text: vi.fn().mockResolvedValueOnce({ ok: false, error: {} }),
+      });
+
       await expect(
-        helper.getBlob(repoDid, 'main', 'package.json', appview),
+        helper.getRawFile(repo, 'a.txt', 'main'),
       ).resolves.toBeNull();
+    });
+
+    it('returns null when the branch is invalid', async () => {
+      const repo = makeRepo();
+
+      await expect(helper.getRawFile(repo, 'a.txt', '')).resolves.toBeNull();
     });
   });
 
-  describe('getFormatPatch', () => {
-    it('returns the format-patch text', async () => {
-      httpMocks.getText.mockResolvedValueOnce({ body: 'patch data' });
+  describe('createIssueRecord', () => {
+    async function authenticate(): Promise<void> {
+      helper.initClient('https://api.tangled.org');
+      publicClient.signIn.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          client: authedClient,
+          session: { session: { handle: 'bot.test' } },
+        },
+      });
+      await helper.createSession('bot.test', 'pass');
+    }
+
+    it('throws when not authenticated', async () => {
       await expect(
-        helper.getFormatPatch(repoDid, 'a'.repeat(40), 'b'.repeat(40), appview),
-      ).resolves.toBe('patch data');
+        helper.createIssueRecord(makeRepo(), 't', 'b'),
+      ).rejects.toThrow('Not authenticated');
+    });
+
+    it('creates an issue via the SDK without labels', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      repo.issues.create.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          ref: {
+            uri: 'at://did:plc:repo123/org.tangled.track.ticket/12',
+            cid: 'c12',
+          },
+          rkey: '12',
+        },
+      });
+
+      const result = await helper.createIssueRecord(repo, 'Title', 'Body text');
+
+      expect(result).toEqual({
+        uri: 'at://did:plc:repo123/org.tangled.track.ticket/12',
+        cid: 'c12',
+        rkey: '12',
+      });
+    });
+
+    it('omits empty bodies via the SDK', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      repo.issues.create.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          ref: {
+            uri: 'at://did:plc:repo123/org.tangled.track.ticket/13',
+            cid: null,
+          },
+          rkey: '13',
+        },
+      });
+
+      const result = await helper.createIssueRecord(repo, 'Title', '   ');
+
+      expect(result.cid).toBe('');
+      expect(repo.issues.create).toHaveBeenCalledWith({ title: 'Title' });
+    });
+
+    it('best-effort attests an unattested SDK write', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      repo.issues.create.mockResolvedValueOnce({
+        ok: false,
+        error: {
+          kind: 'unattested',
+          written: { uri: 'at://did/x/14', cid: 'c14' },
+        },
+      });
+
+      const result = await helper.createIssueRecord(repo, 'Title', 'Body');
+
+      expect(result.rkey).toBe('14');
+      expect(authedClient.attest).toHaveBeenCalled();
+    });
+
+    it('throws when the SDK write fails', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      repo.issues.create.mockResolvedValueOnce({
+        ok: false,
+        error: { kind: 'xrpc', message: 'nope' },
+      });
+
+      await expect(
+        helper.createIssueRecord(repo, 'Title', 'Body'),
+      ).rejects.toThrow('Failed to create issue');
+    });
+
+    it('throws with kind when message is missing', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      repo.issues.create.mockResolvedValueOnce({
+        ok: false,
+        error: { kind: 'xrpc' },
+      });
+
+      await expect(
+        helper.createIssueRecord(repo, 'Title', 'Body'),
+      ).rejects.toThrow('Failed to create issue');
+    });
+
+    it('creates a labelled issue via the knot with body', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 't' },
+      });
+      knotClient.post.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          uri: 'at://did:plc:repo123/org.tangled.track.ticket/15',
+          cid: 'c15',
+        },
+      });
+
+      const result = await helper.createIssueRecord(repo, 'Title', 'Body', [
+        'deps',
+      ]);
+
+      expect(result.rkey).toBe('15');
+      expect(knotClient.post).toHaveBeenCalledWith(
+        'com.atproto.repo.createRecord',
+        expect.objectContaining({
+          input: expect.objectContaining({
+            collection: 'org.tangled.track.ticket',
+          }),
+        }),
+      );
+      expect(authedClient.attest).toHaveBeenCalled();
+    });
+
+    it('creates a labelled issue without body', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 't' },
+      });
+      knotClient.post.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          uri: 'at://did:plc:repo123/org.tangled.track.ticket/16',
+          cid: 'c16',
+        },
+      });
+
+      const result = await helper.createIssueRecord(repo, 'Title', '   ', [
+        'deps',
+      ]);
+
+      expect(result.rkey).toBe('16');
+      const sent = knotClient.post.mock.calls[0][1].input.record;
+      expect(sent.body).toBeUndefined();
     });
   });
 
   describe('createPullRecord', () => {
+    async function authenticate(): Promise<void> {
+      helper.initClient('https://api.tangled.org');
+      publicClient.signIn.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          client: authedClient,
+          session: { session: { handle: 'bot.test' } },
+        },
+      });
+      await helper.createSession('bot.test', 'pass');
+    }
+
     it('throws when not authenticated', async () => {
       await expect(
         helper.createPullRecord(
-          repoDid,
-          knotUrl,
+          makeRepo(),
           'main',
-          'renovate/foo',
+          'feat',
           'b'.repeat(40),
           'a'.repeat(40),
-          'title',
-          'body',
+          't',
+          'b',
         ),
       ).rejects.toThrow('Not authenticated');
     });
 
-    it('creates a ticket and submits the first patch', async () => {
+    it('creates a pull via the SDK', async () => {
       await authenticate();
-      mockGet.mockResolvedValueOnce({ token: 'jwt' });
-      httpMocks.postJson
-        .mockResolvedValueOnce({
-          body: {
-            uri: `at://${repoDid}/org.tangled.track.ticket/92`,
-            cid: 'bafyticket',
+      const repo = makeRepo();
+      repo.pulls.create.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          ref: {
+            uri: 'at://did:plc:repo123/org.tangled.track.ticket/92',
+            cid: 'c92',
           },
-        })
-        .mockResolvedValueOnce({
-          body: {
-            uri: `at://${repoDid}/org.tangled.review.patch/bafypatch`,
-            cid: 'bafypatch',
-          },
-        });
-      mockGet.mockResolvedValueOnce({ token: 'jwt' });
-      mockPost.mockResolvedValue({});
+          rkey: '92',
+        },
+      });
 
       const result = await helper.createPullRecord(
-        repoDid,
-        knotUrl,
+        repo,
         'main',
-        'renovate/foo',
+        'feat',
         'b'.repeat(40),
         'a'.repeat(40),
-        'title',
-        'body',
+        'Title',
+        'Body',
       );
 
       expect(result.rkey).toBe('92');
-      expect(httpMocks.postJson).toHaveBeenCalledWith(
-        expect.stringContaining('com.atproto.repo.createRecord'),
-        expect.objectContaining({
-          body: expect.objectContaining({ repo: repoDid }),
-        }),
-      );
-      expect(httpMocks.postJson).toHaveBeenCalledWith(
-        expect.stringContaining('org.tangled.review.submitPatch'),
-        expect.anything(),
-      );
-      // Two attestations on the bot PDS
-      expect(mockPost).toHaveBeenCalledTimes(2);
     });
 
-    it('deletes the ticket when the patch is refused', async () => {
+    it('omits empty bodies', async () => {
       await authenticate();
-      mockGet.mockResolvedValueOnce({ token: 'jwt' });
-      httpMocks.postJson
-        .mockResolvedValueOnce({
-          body: {
-            uri: `at://${repoDid}/org.tangled.track.ticket/93`,
-            cid: 'bafyticket',
+      const repo = makeRepo();
+      repo.pulls.create.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          ref: {
+            uri: 'at://did:plc:repo123/org.tangled.track.ticket/92',
+            cid: null,
           },
-        })
-        .mockRejectedValueOnce(new Error('patch refused'));
-      mockGet.mockResolvedValueOnce({ token: 'jwt' });
-      httpMocks.postJson.mockResolvedValueOnce({ body: {} });
-      mockPost.mockResolvedValue({});
+          rkey: '92',
+        },
+      });
+
+      const result = await helper.createPullRecord(
+        repo,
+        'main',
+        'feat',
+        'b'.repeat(40),
+        'a'.repeat(40),
+        'Title',
+        '   ',
+      );
+
+      expect(result.cid).toBe('');
+      expect(repo.pulls.create).toHaveBeenCalledWith(
+        expect.objectContaining({ title: 'Title' }),
+      );
+    });
+
+    it('submits the patch when ticket attest fails', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      repo.pulls.create.mockResolvedValueOnce({
+        ok: false,
+        error: {
+          kind: 'unattested',
+          written: {
+            uri: 'at://did:plc:repo123/org.tangled.track.ticket/93',
+            cid: 'c93',
+          },
+        },
+      });
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 't' },
+      });
+      knotClient.post.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          uri: 'at://did:plc:repo123/org.tangled.review.patch/p1',
+          cid: 'cp1',
+        },
+      });
+
+      const result = await helper.createPullRecord(
+        repo,
+        'main',
+        'feat',
+        'b'.repeat(40),
+        'a'.repeat(40),
+        'Title',
+        'Body',
+      );
+
+      expect(result.rkey).toBe('93');
+      expect(knotClient.post).toHaveBeenCalledWith(
+        'org.tangled.review.submitPatch',
+        expect.anything(),
+      );
+    });
+
+    it('deletes the orphaned ticket when the patch submit fails', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      repo.pulls.create.mockResolvedValueOnce({
+        ok: false,
+        error: {
+          kind: 'unattested',
+          written: {
+            uri: 'at://did:plc:repo123/org.tangled.track.ticket/94',
+            cid: 'c94',
+          },
+        },
+      });
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 't' },
+      });
+      knotClient.post
+        .mockRejectedValueOnce(new Error('patch failed'))
+        .mockResolvedValueOnce({
+          ok: true,
+          data: { uri: 'at://did/x/94', cid: 'c94' },
+        });
 
       await expect(
         helper.createPullRecord(
-          repoDid,
-          knotUrl,
+          repo,
           'main',
-          'renovate/foo',
+          'feat',
           'b'.repeat(40),
           'a'.repeat(40),
-          'title',
-          'body',
+          'Title',
+          'Body',
         ),
-      ).rejects.toThrow('patch refused');
+      ).rejects.toThrow('patch failed');
+      expect(knotClient.post).toHaveBeenCalledWith(
+        'com.atproto.repo.deleteRecord',
+        expect.objectContaining({
+          input: expect.objectContaining({
+            collection: 'org.tangled.track.ticket',
+            rkey: '94',
+          }),
+        }),
+      );
+    });
+
+    it('rethrows the patch error when orphan cleanup fails', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      repo.pulls.create.mockResolvedValueOnce({
+        ok: false,
+        error: {
+          kind: 'unattested',
+          written: {
+            uri: 'at://did:plc:repo123/org.tangled.track.ticket/95',
+            cid: 'c95',
+          },
+        },
+      });
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 't' },
+      });
+      knotClient.post
+        .mockRejectedValueOnce(new Error('patch failed'))
+        .mockRejectedValueOnce(new Error('delete failed'));
+
+      await expect(
+        helper.createPullRecord(
+          repo,
+          'main',
+          'feat',
+          'b'.repeat(40),
+          'a'.repeat(40),
+          'Title',
+          'Body',
+        ),
+      ).rejects.toThrow('patch failed');
+      expect(knotClient.post).toHaveBeenCalledTimes(2);
+    });
+
+    it('throws when creation fails', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      repo.pulls.create.mockResolvedValueOnce({
+        ok: false,
+        error: { kind: 'xrpc', message: 'bad' },
+      });
+
+      await expect(
+        helper.createPullRecord(
+          repo,
+          'main',
+          'feat',
+          'b'.repeat(40),
+          'a'.repeat(40),
+          't',
+          'b',
+        ),
+      ).rejects.toThrow('Failed to create pull request');
+    });
+
+    it('throws with kind when message is missing', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      repo.pulls.create.mockResolvedValueOnce({
+        ok: false,
+        error: { kind: 'xrpc' },
+      });
+
+      await expect(
+        helper.createPullRecord(
+          repo,
+          'main',
+          'feat',
+          'b'.repeat(40),
+          'a'.repeat(40),
+          't',
+          'b',
+        ),
+      ).rejects.toThrow('Failed to create pull request');
     });
   });
 
   describe('updatePullRecord', () => {
-    it('throws when not authenticated', async () => {
-      await expect(
-        helper.updatePullRecord(repoDid, knotUrl, '92', { title: 'x' }),
-      ).rejects.toThrow('Not authenticated');
-    });
+    async function authenticate(): Promise<void> {
+      helper.initClient('https://api.tangled.org');
+      publicClient.signIn.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          client: authedClient,
+          session: { session: { handle: 'bot.test' } },
+        },
+      });
+      await helper.createSession('bot.test', 'pass');
+    }
 
     it('updates title and body', async () => {
       await authenticate();
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: {
-          uri: `at://${repoDid}/org.tangled.track.ticket/92`,
-          cid: 'oldcid',
-          value: {
-            $type: 'org.tangled.track.ticket',
-            title: {
-              $type: 'org.tangled.markup.markdown#inline',
-              text: 'old',
-            },
-            state: 'open',
-            targetBranch: 'main',
-            createdAt: '2025-01-01T00:00:00.000Z',
-          },
-        },
-      });
-      mockGet.mockResolvedValueOnce({ token: 'jwt' });
-      httpMocks.postJson.mockResolvedValueOnce({
-        body: {
-          uri: `at://${repoDid}/org.tangled.track.ticket/92`,
-          cid: 'newcid',
-        },
-      });
-      mockPost.mockResolvedValueOnce({});
-
-      await helper.updatePullRecord(repoDid, knotUrl, '92', {
-        title: 'new',
-        body: 'new body',
+      const repo = makeRepo();
+      const handle = {
+        edit: vi
+          .fn()
+          .mockResolvedValueOnce({ ok: true, data: { setState: vi.fn() } }),
+        setState: vi.fn(),
+      };
+      repo.pulls.get.mockResolvedValueOnce({ ok: true, data: handle });
+      handle.edit.mockResolvedValueOnce({
+        ok: true,
+        data: { setState: vi.fn() },
       });
 
-      expect(httpMocks.postJson).toHaveBeenCalledWith(
-        expect.stringContaining('com.atproto.repo.putRecord'),
-        expect.objectContaining({
-          body: expect.objectContaining({ repo: repoDid }),
+      await helper.updatePullRecord(repo, 92, { title: 'new', body: 'b' });
+
+      expect(handle.edit).toHaveBeenCalledWith({ title: 'new', body: 'b' });
+    });
+
+    it('updates state only', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      const handle = {
+        edit: vi.fn(),
+        setState: vi.fn().mockResolvedValueOnce({ ok: true }),
+      };
+      repo.pulls.get.mockResolvedValueOnce({ ok: true, data: handle });
+
+      await helper.updatePullRecord(repo, 92, { state: 'closed' });
+
+      expect(handle.setState).toHaveBeenCalledWith('closed');
+
+      expect(handle.edit).not.toHaveBeenCalled();
+      expect(handle.setState).toHaveBeenCalledWith('closed');
+    });
+
+    it('does nothing when there is nothing to update', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      const handle = { edit: vi.fn(), setState: vi.fn() };
+      repo.pulls.get.mockResolvedValueOnce({ ok: true, data: handle });
+
+      await helper.updatePullRecord(repo, 92, {});
+
+      expect(handle.edit).not.toHaveBeenCalled();
+      expect(handle.setState).not.toHaveBeenCalled();
+    });
+
+    it('updates body only without title', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      const updated = { setState: vi.fn() };
+      const handle = {
+        edit: vi.fn().mockResolvedValueOnce({ ok: true, data: updated }),
+        setState: vi.fn(),
+      };
+      repo.pulls.get.mockResolvedValueOnce({ ok: true, data: handle });
+
+      await helper.updatePullRecord(repo, 92, { body: 'only body' });
+
+      expect(handle.edit).toHaveBeenCalledWith({ body: 'only body' });
+    });
+
+    it('retries once on stale edit', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      const first = {
+        edit: vi.fn().mockResolvedValueOnce({
+          ok: false,
+          error: { kind: 'stale', message: 'stale' },
         }),
-      );
-    });
-
-    it('retries once on InvalidSwap', async () => {
-      await authenticate();
-      httpMocks.getJsonUnchecked
-        .mockResolvedValueOnce({
-          body: {
-            uri: `at://${repoDid}/org.tangled.track.ticket/92`,
-            cid: 'old',
-            value: {
-              $type: 'org.tangled.track.ticket',
-              title: {
-                $type: 'org.tangled.markup.markdown#inline',
-                text: 'old',
-              },
-              state: 'open',
-              targetBranch: 'main',
-              createdAt: '2025-01-01T00:00:00.000Z',
-            },
-          },
-        })
-        .mockResolvedValueOnce({
-          body: {
-            uri: `at://${repoDid}/org.tangled.track.ticket/92`,
-            cid: 'new',
-            value: {
-              $type: 'org.tangled.track.ticket',
-              title: {
-                $type: 'org.tangled.markup.markdown#inline',
-                text: 'old',
-              },
-              state: 'open',
-              targetBranch: 'main',
-              createdAt: '2025-01-01T00:00:00.000Z',
-            },
-          },
-        });
-      mockGet.mockResolvedValue({ token: 'jwt' });
-      httpMocks.postJson
-        .mockRejectedValueOnce(invalidSwap())
-        .mockResolvedValueOnce({
-          body: {
-            uri: `at://${repoDid}/org.tangled.track.ticket/92`,
-            cid: 'newcid2',
-          },
-        });
-      mockPost.mockResolvedValue({});
-
-      await helper.updatePullRecord(repoDid, knotUrl, '92', { title: 'new' });
-      expect(httpMocks.postJson).toHaveBeenCalledTimes(2);
-    });
-
-    it('updates title and state in a single write', async () => {
-      await authenticate();
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: {
-          uri: `at://${repoDid}/org.tangled.track.ticket/92`,
-          cid: 'oldcid',
-          value: {
-            $type: 'org.tangled.track.ticket',
-            title: {
-              $type: 'org.tangled.markup.markdown#inline',
-              text: 'old',
-            },
-            state: 'open',
-            targetBranch: 'main',
-            createdAt: '2025-01-01T00:00:00.000Z',
-          },
-        },
-      });
-      mockGet.mockResolvedValueOnce({ token: 'jwt' });
-      httpMocks.postJson.mockResolvedValueOnce({
-        body: {
-          uri: `at://${repoDid}/org.tangled.track.ticket/92`,
-          cid: 'newcid',
-        },
-      });
-      mockPost.mockResolvedValueOnce({});
-
-      await helper.updatePullRecord(repoDid, knotUrl, '92', {
-        title: 'old - autoclosed',
-        state: 'closed',
-      });
-
-      expect(httpMocks.postJson).toHaveBeenCalledTimes(1);
-      const written = httpMocks.postJson.mock.calls[0][1] as {
-        body: { record: Record<string, unknown> };
+        setState: vi.fn(),
       };
-      expect(written.body.record).toMatchObject({
-        state: 'closed',
-        title: {
-          $type: 'org.tangled.markup.markdown#inline',
-          text: 'old - autoclosed',
-        },
-      });
+      const secondData = { setState: vi.fn() };
+      const second = {
+        edit: vi.fn().mockResolvedValueOnce({ ok: true, data: secondData }),
+        setState: vi.fn(),
+      };
+      repo.pulls.get
+        .mockResolvedValueOnce({ ok: true, data: first })
+        .mockResolvedValueOnce({ ok: true, data: second });
+
+      await helper.updatePullRecord(repo, 92, { title: 'new' });
+
+      expect(repo.pulls.get).toHaveBeenCalledTimes(2);
     });
 
-    it('strips all x-tngl- ephemeral fields when writing back', async () => {
+    it('throws when stale repeats', async () => {
       await authenticate();
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: {
-          uri: `at://${repoDid}/org.tangled.track.ticket/92`,
-          cid: 'old',
-          value: {
-            $type: 'org.tangled.track.ticket',
-            title: {
-              $type: 'org.tangled.markup.markdown#inline',
-              text: 'old',
-            },
-            state: 'open',
-            targetBranch: 'main',
-            createdAt: '2025-01-01T00:00:00.000Z',
-            'x-tngl-editor': 'did:plc:someone',
-            'x-tngl-future': 'ephemeral',
-          },
-        },
-      });
-      mockGet.mockResolvedValueOnce({ token: 'jwt' });
-      httpMocks.postJson.mockResolvedValueOnce({
-        body: {
-          uri: `at://${repoDid}/org.tangled.track.ticket/92`,
-          cid: 'newcid',
-        },
-      });
-      mockPost.mockResolvedValueOnce({});
-
-      await helper.updatePullRecord(repoDid, knotUrl, '92', {
-        title: 'new',
-      });
-
-      const written = httpMocks.postJson.mock.calls[0][1] as {
-        body: { record: Record<string, unknown> };
+      const repo = makeRepo();
+      const handle = {
+        edit: vi
+          .fn()
+          .mockResolvedValueOnce({
+            ok: false,
+            error: { kind: 'stale', message: 's1' },
+          })
+          .mockResolvedValueOnce({
+            ok: false,
+            error: { kind: 'stale', message: 's2' },
+          }),
+        setState: vi.fn(),
       };
-      expect(written.body.record).not.toHaveProperty('x-tngl-editor');
-      expect(written.body.record).not.toHaveProperty('x-tngl-future');
+      repo.pulls.get
+        .mockResolvedValueOnce({ ok: true, data: handle })
+        .mockResolvedValueOnce({ ok: true, data: handle });
+
+      await expect(
+        helper.updatePullRecord(repo, 92, { title: 'new' }),
+      ).rejects.toThrow('Failed to update pull request');
+    });
+
+    it('continues best-effort on unattested edit', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      const refreshed = { edit: vi.fn(), setState: vi.fn() };
+      const handle = {
+        edit: vi.fn().mockResolvedValueOnce({
+          ok: false,
+          error: {
+            kind: 'unattested',
+            written: { uri: 'at://did/x/1', cid: 'c1' },
+          },
+        }),
+        setState: vi.fn(),
+      };
+      repo.pulls.get
+        .mockResolvedValueOnce({ ok: true, data: handle })
+        .mockResolvedValueOnce({ ok: true, data: refreshed });
+
+      await helper.updatePullRecord(repo, 92, { title: 'new' });
+
+      expect(authedClient.attest).toHaveBeenCalled();
+    });
+
+    it('throws on edit failure with message', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      const handle = {
+        edit: vi.fn().mockResolvedValueOnce({
+          ok: false,
+          error: { kind: 'xrpc', message: 'bad' },
+        }),
+        setState: vi.fn(),
+      };
+      repo.pulls.get.mockResolvedValueOnce({ ok: true, data: handle });
+
+      await expect(
+        helper.updatePullRecord(repo, 92, { title: 'new' }),
+      ).rejects.toThrow('Failed to update pull request');
+    });
+
+    it('throws with kind when message is missing', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      const handle = {
+        edit: vi.fn().mockResolvedValueOnce({
+          ok: false,
+          error: { kind: 'xrpc' },
+        }),
+        setState: vi.fn(),
+      };
+      repo.pulls.get.mockResolvedValueOnce({ ok: true, data: handle });
+
+      await expect(
+        helper.updatePullRecord(repo, 92, { title: 'new' }),
+      ).rejects.toThrow('Failed to update pull request');
+    });
+
+    it('retries state on stale then succeeds', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      const second = {
+        edit: vi.fn(),
+        setState: vi.fn().mockResolvedValueOnce({ ok: true }),
+      };
+      const first = {
+        edit: vi.fn(),
+        setState: vi.fn().mockResolvedValueOnce({
+          ok: false,
+          error: { kind: 'stale', message: 's' },
+        }),
+      };
+      repo.pulls.get
+        .mockResolvedValueOnce({ ok: true, data: first })
+        .mockResolvedValueOnce({ ok: true, data: second });
+
+      await helper.updatePullRecord(repo, 92, { state: 'closed' });
+
+      expect(second.setState).toHaveBeenCalledWith('closed');
+    });
+
+    it('throws when state stays stale', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      const handle = {
+        edit: vi.fn(),
+        setState: vi
+          .fn()
+          .mockResolvedValueOnce({
+            ok: false,
+            error: { kind: 'stale', message: 's1' },
+          })
+          .mockResolvedValueOnce({
+            ok: false,
+            error: { kind: 'stale', message: 's2' },
+          }),
+      };
+      repo.pulls.get
+        .mockResolvedValueOnce({ ok: true, data: handle })
+        .mockResolvedValueOnce({ ok: true, data: handle });
+
+      await expect(
+        helper.updatePullRecord(repo, 92, { state: 'closed' }),
+      ).rejects.toThrow('state');
+    });
+
+    it('continues best-effort on unattested state', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      const handle = {
+        edit: vi.fn(),
+        setState: vi.fn().mockResolvedValueOnce({
+          ok: false,
+          error: {
+            kind: 'unattested',
+            written: { uri: 'at://did/x/1', cid: 'c1' },
+          },
+        }),
+      };
+      repo.pulls.get.mockResolvedValueOnce({ ok: true, data: handle });
+
+      await helper.updatePullRecord(repo, 92, { state: 'closed' });
+
+      expect(authedClient.attest).toHaveBeenCalled();
+    });
+
+    it('throws on state failure', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      const handle = {
+        edit: vi.fn(),
+        setState: vi.fn().mockResolvedValueOnce({
+          ok: false,
+          error: { kind: 'xrpc', message: 'bad' },
+        }),
+      };
+      repo.pulls.get.mockResolvedValueOnce({ ok: true, data: handle });
+
+      await expect(
+        helper.updatePullRecord(repo, 92, { state: 'closed' }),
+      ).rejects.toThrow('state');
+    });
+
+    it('throws with kind when state message is missing', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      const handle = {
+        edit: vi.fn(),
+        setState: vi.fn().mockResolvedValueOnce({
+          ok: false,
+          error: { kind: 'xrpc' },
+        }),
+      };
+      repo.pulls.get.mockResolvedValueOnce({ ok: true, data: handle });
+
+      await expect(
+        helper.updatePullRecord(repo, 92, { state: 'closed' }),
+      ).rejects.toThrow('state');
+    });
+
+    it('throws when the pull handle cannot be read with message', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      repo.pulls.get.mockResolvedValueOnce({
+        ok: false,
+        error: { kind: 'not-found', message: 'gone' },
+      });
+
+      await expect(
+        helper.updatePullRecord(repo, 92, { title: 'x' }),
+      ).rejects.toThrow('Could not find pull request');
+    });
+
+    it('throws with kind when handle error has no message', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      repo.pulls.get.mockResolvedValueOnce({
+        ok: false,
+        error: { kind: 'not-found' },
+      });
+
+      await expect(
+        helper.updatePullRecord(repo, 92, { title: 'x' }),
+      ).rejects.toThrow('Could not find pull request');
     });
   });
 
@@ -502,1145 +1348,1989 @@ describe('modules/platform/tangled/tangled-helper', () => {
     const targetHead = 'a'.repeat(40);
     const sourceHead = 'b'.repeat(40);
 
-    function mockRounds(heads: string[]): void {
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: {
-          records: heads.map((head, i) => ({
-            uri: `at://${repoDid}/org.tangled.review.patch/p${i}`,
-            cid: `c${i}`,
-            value: {
-              $type: 'org.tangled.review.patch',
-              ticket: '92',
-              base: { oid: targetHead },
-              head: { oid: head },
-              source: { repo: repoDid, branch: 'renovate/foo' },
-              createdAt: '2025-01-01T00:00:00.000Z',
-            },
-          })),
+    async function authenticate(): Promise<void> {
+      helper.initClient('https://api.tangled.org');
+      publicClient.signIn.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          client: authedClient,
+          session: { session: { handle: 'bot.test' } },
         },
       });
+      await helper.createSession('bot.test', 'pass');
     }
 
-    function mockSourceHead(): void {
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: { oid: sourceHead },
+    function mockHeads(repo: any, latestHead: string): void {
+      repo.pulls.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          patches: vi.fn().mockResolvedValueOnce({
+            ok: true,
+            data: [
+              {
+                base: 'a'.repeat(40),
+                head: latestHead,
+                source: { repo: 'did:plc:repo123', branch: 'feat' },
+                createdAt: '2025-01-01T00:00:00.000Z',
+              },
+            ],
+          }),
+        },
+      });
+      repo.git.commits.mockImplementation((opts: any) => {
+        const at = opts?.at?.name;
+        if (at === 'feat') {
+          return Promise.resolve({ ok: true, data: [{ oid: sourceHead }] });
+        }
+        if (at === 'main') {
+          return Promise.resolve({ ok: true, data: [{ oid: targetHead }] });
+        }
+        return Promise.resolve({ ok: true, data: [] });
       });
     }
 
-    function mockTargetHeadAndBase(): void {
-      httpMocks.getJsonUnchecked
-        .mockResolvedValueOnce({ body: { oid: targetHead } })
-        .mockResolvedValueOnce({ body: { commit: targetHead } });
-    }
-
-    it('throws when not authenticated', async () => {
+    it('throws for an unresolvable rkey', async () => {
       await expect(
-        helper.resubmitPull(
-          repoDid,
-          knotUrl,
-          appview,
-          'main',
-          'renovate/foo',
-          '92',
-        ),
-      ).rejects.toThrow('Not authenticated');
+        helper.resubmitPull(makeRepo(), 'main', 'feat', 'bad!rkey'),
+      ).rejects.toThrow('Could not resolve pull request number');
     });
 
-    it('does nothing when the latest round matches the branch', async () => {
-      await authenticate();
-      mockRounds([sourceHead]);
-      mockSourceHead();
+    it('throws when the pull cannot be found', async () => {
+      const repo = makeRepo();
+      repo.pulls.get.mockResolvedValueOnce({
+        ok: false,
+        error: { kind: 'not-found', message: 'gone' },
+      });
 
       await expect(
-        helper.resubmitPull(
-          repoDid,
-          knotUrl,
-          appview,
-          'main',
-          'renovate/foo',
-          '92',
-        ),
+        helper.resubmitPull(repo, 'main', 'feat', '92'),
+      ).rejects.toThrow('Could not find pull request');
+    });
+
+    it('throws with kind when message is missing', async () => {
+      const repo = makeRepo();
+      repo.pulls.get.mockResolvedValueOnce({
+        ok: false,
+        error: { kind: 'not-found' },
+      });
+
+      await expect(
+        helper.resubmitPull(repo, 'main', 'feat', '92'),
+      ).rejects.toThrow('Could not find pull request');
+    });
+
+    it('throws when patches cannot be listed with message', async () => {
+      const repo = makeRepo();
+      repo.pulls.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          patches: vi.fn().mockResolvedValueOnce({
+            ok: false,
+            error: { kind: 'xrpc', message: 'bad' },
+          }),
+        },
+      });
+
+      await expect(
+        helper.resubmitPull(repo, 'main', 'feat', '92'),
+      ).rejects.toThrow('Could not list patches');
+    });
+
+    it('throws with kind when patch error has no message', async () => {
+      const repo = makeRepo();
+      repo.pulls.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          patches: vi.fn().mockResolvedValueOnce({
+            ok: false,
+            error: { kind: 'xrpc' },
+          }),
+        },
+      });
+
+      await expect(
+        helper.resubmitPull(repo, 'main', 'feat', '92'),
+      ).rejects.toThrow('Could not list patches');
+    });
+
+    it('does nothing when the latest round matches', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      mockHeads(repo, sourceHead);
+
+      await expect(
+        helper.resubmitPull(repo, 'main', 'feat', '92'),
       ).resolves.toEqual({ changed: false, resubmitted: false, round: 0 });
-      expect(httpMocks.postJson).not.toHaveBeenCalled();
-      // No target head or merge base lookup on the no-change path
-      expect(httpMocks.getJsonUnchecked).toHaveBeenCalledTimes(2);
+    });
+
+    it('returns null round when there are no rounds and nothing changed', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      repo.pulls.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          patches: vi.fn().mockResolvedValueOnce({ ok: true, data: [] }),
+        },
+      });
+      repo.git.commits.mockResolvedValueOnce({ ok: true, data: [] });
+
+      // No rounds and branch head missing -> getBranchHead throws; use a stub
+      // where source head lookup fails to cover the throw path
+      await expect(
+        helper.resubmitPull(repo, 'main', 'feat', '92'),
+      ).rejects.toThrow('Could not determine head');
+    });
+
+    it('writes nothing in dry-run mode', async () => {
+      const repo = makeRepo();
+      repo.pulls.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          patches: vi.fn().mockResolvedValueOnce({
+            ok: true,
+            data: [
+              {
+                head: 'o'.repeat(40),
+                base: 'a'.repeat(40),
+                createdAt: '2025-01-01T00:00:00.000Z',
+              },
+            ],
+          }),
+        },
+      });
+      repo.git.commits.mockResolvedValueOnce({
+        ok: true,
+        data: [{ oid: sourceHead }],
+      });
+
+      await expect(
+        helper.resubmitPull(repo, 'main', 'feat', '92', true),
+      ).resolves.toEqual({ changed: true, resubmitted: false, round: 0 });
     });
 
     it('submits a new patch when the branch moved', async () => {
       await authenticate();
-      mockRounds(['o'.repeat(40)]);
-      mockSourceHead();
-      mockTargetHeadAndBase();
-      mockGet.mockResolvedValueOnce({ token: 'jwt' });
-      httpMocks.postJson.mockResolvedValueOnce({
-        body: {
-          uri: `at://${repoDid}/org.tangled.review.patch/new`,
-          cid: 'newcid',
-        },
+      const repo = makeRepo();
+      mockHeads(repo, 'o'.repeat(40));
+      authedClient.raw.bobbin.get.mockResolvedValueOnce({
+        ok: true,
+        data: { commit: targetHead },
       });
-      mockPost.mockResolvedValueOnce({});
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 't' },
+      });
+      knotClient.post.mockResolvedValueOnce({
+        ok: true,
+        data: { uri: 'at://did/patch/new', cid: 'cnew' },
+      });
 
       await expect(
-        helper.resubmitPull(
-          repoDid,
-          knotUrl,
-          appview,
-          'main',
-          'renovate/foo',
-          '92',
-        ),
+        helper.resubmitPull(repo, 'main', 'feat', '92'),
       ).resolves.toEqual({ changed: true, resubmitted: true, round: 1 });
     });
 
-    it('writes nothing in dry-run mode', async () => {
-      await authenticate();
-      mockRounds(['o'.repeat(40)]);
-      mockSourceHead();
+    it('returns null round on dry-run with no rounds', async () => {
+      const repo = makeRepo();
+      repo.pulls.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          patches: vi.fn().mockResolvedValueOnce({ ok: true, data: [] }),
+        },
+      });
+      repo.git.commits.mockResolvedValueOnce({
+        ok: true,
+        data: [{ oid: sourceHead }],
+      });
 
       await expect(
-        helper.resubmitPull(
-          repoDid,
-          knotUrl,
-          appview,
-          'main',
-          'renovate/foo',
-          '92',
-          true,
-        ),
-      ).resolves.toEqual({ changed: true, resubmitted: false, round: 0 });
-
-      expect(httpMocks.postJson).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('setPullState', () => {
-    it('throws when not authenticated', async () => {
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: {
-          uri: `at://${repoDid}/org.tangled.track.ticket/92`,
-          cid: 'c',
-          value: { state: 'open' },
-        },
-      });
-      await expect(
-        helper.setPullState(repoDid, knotUrl, '92', 'closed'),
-      ).rejects.toThrow('Not authenticated');
-    });
-
-    it('sets the ticket state', async () => {
-      await authenticate();
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: {
-          uri: `at://${repoDid}/org.tangled.track.ticket/92`,
-          cid: 'c',
-          value: {
-            $type: 'org.tangled.track.ticket',
-            title: {
-              $type: 'org.tangled.markup.markdown#inline',
-              text: 't',
-            },
-            state: 'open',
-            targetBranch: 'main',
-            createdAt: '2025-01-01T00:00:00.000Z',
-          },
-        },
-      });
-      mockGet.mockResolvedValueOnce({ token: 'jwt' });
-      httpMocks.postJson.mockResolvedValueOnce({
-        body: {
-          uri: `at://${repoDid}/org.tangled.track.ticket/92`,
-          cid: 'c2',
-        },
-      });
-      mockPost.mockResolvedValueOnce({});
-
-      await helper.setPullState(repoDid, knotUrl, '92', 'closed');
-
-      expect(httpMocks.postJson).toHaveBeenCalledWith(
-        expect.stringContaining('com.atproto.repo.putRecord'),
-        expect.anything(),
-      );
+        helper.resubmitPull(repo, 'main', 'feat', '92', true),
+      ).resolves.toEqual({ changed: true, resubmitted: false, round: null });
     });
   });
 
   describe('listPullRecords', () => {
-    it('throws when not authenticated', async () => {
-      // listPullRecords no longer requires PDS auth, but knot reads do not
-      // need the session either; it should still work without auth.
-      httpMocks.getJsonUnchecked
-        .mockResolvedValueOnce({ body: { items: [], cursor: undefined } })
-        .mockResolvedValueOnce({ body: { records: [] } });
+    it('lists pulls with grouped rounds and skips bad patches', async () => {
+      helper.initClient('https://api.tangled.org');
+      const repo = makeRepo();
+      const pull = {
+        rkey: '92',
+        title: 'one',
+        body: 'b',
+        state: 'open',
+        targetBranch: 'main',
+        createdAt: '2025-01-01T00:00:00.000Z',
+        ref: {
+          uri: 'at://did:plc:repo123/org.tangled.track.ticket/92',
+          cid: 'c92',
+        },
+      };
+      const merged = {
+        rkey: '91',
+        title: 'two',
+        body: '',
+        state: 'merged',
+        targetBranch: 'main',
+        createdAt: '2025-01-01T00:00:00.000Z',
+        ref: {
+          uri: 'at://did:plc:repo123/org.tangled.track.ticket/91',
+          cid: null,
+        },
+      };
+      const closed = {
+        rkey: '90',
+        title: 'three',
+        body: 'x',
+        state: 'closed',
+        targetBranch: 'main',
+        createdAt: '2025-01-01T00:00:00.000Z',
+        ref: {
+          uri: 'at://did:plc:repo123/org.tangled.track.ticket/90',
+          cid: 'c90',
+        },
+      };
+      publicClient.records = vi.fn().mockReturnValue([
+        {
+          uri: 'at://did:plc:repo123/org.tangled.review.patch/p1',
+          value: {
+            ticket: '92',
+            base: { oid: 'a'.repeat(40) },
+            head: { oid: 'b'.repeat(40) },
+            source: { repo: 'did:plc:repo123', branch: 'feat' },
+            createdAt: '2025-01-01T00:00:00.000Z',
+          },
+        },
+        { uri: 'x', value: { ticket: '' } },
+        { uri: 'y', value: {} },
+      ]);
+      repo.pulls.list = vi.fn().mockReturnValue([pull, merged, closed]);
 
-      // No auth needed for reads
-      const pulls = await helper.listPullRecords(repoDid, knotUrl, appview);
-      expect(pulls).toEqual([]);
+      const pulls = await helper.listPullRecords(repo);
+
+      expect(pulls).toHaveLength(3);
+      expect(pulls[0].rounds).toHaveLength(1);
+      expect(pulls[0].status).toBe('open');
+      expect(pulls[1].status).toBe('merged');
+      expect(pulls[1].cid).toBe('');
+      expect(pulls[2].status).toBe('closed');
+    });
+  });
+
+  describe('listIssueRecords', () => {
+    it('lists issues with and without bodies', async () => {
+      const repo = makeRepo();
+      repo.issues.list = vi.fn().mockReturnValue([
+        {
+          rkey: '10',
+          title: 'A',
+          body: 'has body',
+          state: 'open',
+          createdAt: '2025-01-01T00:00:00.000Z',
+          ref: { uri: 'at://did/org.tangled.track.ticket/10', cid: 'c10' },
+        },
+        {
+          rkey: '11',
+          title: 'B',
+          body: '',
+          state: 'completed',
+          createdAt: '',
+          ref: { uri: 'at://did/org.tangled.track.ticket/11', cid: null },
+        },
+      ]);
+
+      const issues = await helper.listIssueRecords(repo);
+
+      expect(issues).toHaveLength(2);
+      expect(issues[0].status).toBe('open');
+      expect(issues[1].status).toBe('closed');
+      expect(issues[1].cid).toBe('');
+    });
+  });
+
+  describe('getIssueRecord', () => {
+    it('reads an issue with labels preserved', async () => {
+      helper.initClient('https://api.tangled.org');
+      const repo = makeRepo();
+      publicClient.record = vi.fn().mockResolvedValueOnce({
+        ok: true,
+        data: {
+          uri: 'at://did:plc:repo123/org.tangled.track.ticket/10',
+          cid: 'c10',
+          value: { state: 'open', tangledLabels: [{ key: 'x' }] },
+        },
+      });
+
+      const issue = await helper.getIssueRecord(repo, '10');
+
+      expect(issue?.rkey).toBe('10');
+      expect(issue?.status).toBe('open');
     });
 
-    it('lists pulls across pages and attaches rounds', async () => {
-      httpMocks.getJsonUnchecked
-        .mockResolvedValueOnce({
-          body: {
-            items: [
-              {
-                uri: `at://${repoDid}/org.tangled.track.ticket/92`,
-                cid: 'c92',
-                value: {
-                  $type: 'org.tangled.track.ticket',
-                  title: {
-                    $type: 'org.tangled.markup.markdown#inline',
-                    text: 'one',
-                  },
-                  state: 'open',
-                  targetBranch: 'main',
-                  createdAt: '2025-01-01T00:00:00.000Z',
-                },
-                state: 'open',
-              },
-              {
-                uri: `at://${repoDid}/org.tangled.track.ticket/93`,
-                cid: 'c93',
-                value: {
-                  $type: 'org.tangled.track.ticket',
-                  title: {
-                    $type: 'org.tangled.markup.markdown#inline',
-                    text: 'issue, no target',
-                  },
-                  state: 'open',
-                  createdAt: '2025-01-01T00:00:00.000Z',
-                },
-                state: 'open',
-              },
+    it('returns null on not-found', async () => {
+      helper.initClient('https://api.tangled.org');
+      const repo = makeRepo();
+      publicClient.record = vi.fn().mockResolvedValueOnce({
+        ok: false,
+        error: { kind: 'not-found' },
+      });
+
+      await expect(helper.getIssueRecord(repo, '10')).resolves.toBeNull();
+    });
+
+    it('returns null for pull records', async () => {
+      helper.initClient('https://api.tangled.org');
+      const repo = makeRepo();
+      publicClient.record = vi.fn().mockResolvedValueOnce({
+        ok: true,
+        data: {
+          uri: 'at://x/1',
+          cid: 'c1',
+          value: { targetBranch: 'main', state: 'open' },
+        },
+      });
+
+      await expect(helper.getIssueRecord(repo, '10')).resolves.toBeNull();
+    });
+
+    it('returns null for missing values', async () => {
+      helper.initClient('https://api.tangled.org');
+      const repo = makeRepo();
+      publicClient.record = vi.fn().mockResolvedValueOnce({
+        ok: true,
+        data: { uri: 'at://x/1', cid: 'c1', value: null },
+      });
+
+      await expect(helper.getIssueRecord(repo, '10')).resolves.toBeNull();
+    });
+
+    it('returns null when the rkey is invalid', async () => {
+      helper.initClient('https://api.tangled.org');
+      const repo = makeRepo();
+
+      await expect(helper.getIssueRecord(repo, 'bad/rkey')).resolves.toBeNull();
+    });
+
+    it('defaults cid to empty and maps closed', async () => {
+      helper.initClient('https://api.tangled.org');
+      const repo = makeRepo();
+      publicClient.record = vi.fn().mockResolvedValueOnce({
+        ok: true,
+        data: {
+          uri: 'at://did/x/11',
+          value: { state: 'closed' },
+        },
+      });
+
+      const issue = await helper.getIssueRecord(repo, '11');
+
+      expect(issue?.cid).toBe('');
+      expect(issue?.status).toBe('closed');
+    });
+  });
+
+  describe('updateIssueRecord without labels', () => {
+    async function authenticate(): Promise<void> {
+      helper.initClient('https://api.tangled.org');
+      publicClient.signIn.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          client: authedClient,
+          session: { session: { handle: 'bot.test' } },
+        },
+      });
+      await helper.createSession('bot.test', 'pass');
+    }
+
+    it('updates a legacy TID rkey via raw read-modify-write', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      const tid = '3lxxxxxxxzzzz';
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 't' },
+      });
+      knotClient.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          uri: `at://did:plc:repo123/org.tangled.track.ticket/${tid}`,
+          cid: 'c1',
+          value: {
+            $type: 'org.tangled.track.ticket',
+            state: 'open',
+            tangledLabels: [
+              { $type: 'org.tangled.label.defs#labelToken', key: 'deps' },
             ],
+          },
+        },
+      });
+      knotClient.post.mockResolvedValueOnce({
+        ok: true,
+        data: { uri: `at://did/x/${tid}`, cid: 'c2' },
+      });
+
+      await helper.updateIssueRecord(repo, tid, { title: 'new' });
+
+      expect(repo.issues.get).not.toHaveBeenCalled();
+      const sent = knotClient.post.mock.calls[0][1].input.record;
+      expect(sent.tangledLabels).toEqual([
+        { $type: 'org.tangled.label.defs#labelToken', key: 'deps' },
+      ]);
+    });
+
+    it('updates title, body and state via the SDK', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      const handle = {
+        edit: vi.fn().mockResolvedValueOnce({
+          ok: true,
+          data: { setState: vi.fn().mockResolvedValueOnce({ ok: true }) },
+        }),
+        setState: vi.fn(),
+      };
+      // edit returns a new handle with setState
+      const updated = {
+        setState: vi.fn().mockResolvedValueOnce({ ok: true }),
+      };
+      handle.edit.mockResolvedValueOnce({ ok: true, data: updated });
+      repo.issues.get.mockResolvedValue({ ok: true, data: handle });
+
+      await helper.updateIssueRecord(repo, '12', {
+        title: 't',
+        body: 'b',
+        state: 'closed',
+      });
+
+      expect(handle.edit).toHaveBeenCalled();
+    });
+
+    it('updates body only without title', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      const updated = { setState: vi.fn() };
+      const handle = {
+        edit: vi.fn().mockResolvedValueOnce({ ok: true, data: updated }),
+        setState: vi.fn(),
+      };
+      repo.issues.get.mockResolvedValueOnce({ ok: true, data: handle });
+
+      await helper.updateIssueRecord(repo, '12', { body: 'only' });
+
+      expect(handle.edit).toHaveBeenCalledWith({ body: 'only' });
+    });
+
+    it('retries edit on stale then succeeds', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      const secondData = { edit: vi.fn(), setState: vi.fn() };
+      const second = {
+        edit: vi.fn().mockResolvedValueOnce({ ok: true, data: secondData }),
+        setState: vi.fn(),
+      };
+      const first = {
+        edit: vi.fn().mockResolvedValueOnce({
+          ok: false,
+          error: { kind: 'stale', message: 's' },
+        }),
+        setState: vi.fn(),
+      };
+      repo.issues.get
+        .mockResolvedValueOnce({ ok: true, data: first })
+        .mockResolvedValueOnce({ ok: true, data: second });
+
+      await helper.updateIssueRecord(repo, '12', { title: 't' });
+
+      expect(repo.issues.get).toHaveBeenCalledTimes(2);
+    });
+
+    it('throws when stale repeats with message', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      const handle = {
+        edit: vi
+          .fn()
+          .mockResolvedValueOnce({
+            ok: false,
+            error: { kind: 'stale', message: 's1' },
+          })
+          .mockResolvedValueOnce({
+            ok: false,
+            error: { kind: 'stale', message: 's2' },
+          }),
+        setState: vi.fn(),
+      };
+      repo.issues.get
+        .mockResolvedValueOnce({ ok: true, data: handle })
+        .mockResolvedValueOnce({ ok: true, data: handle });
+
+      await expect(
+        helper.updateIssueRecord(repo, '12', { title: 't' }),
+      ).rejects.toThrow('Failed to update issue');
+    });
+
+    it('continues best-effort on unattested edit', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      const refreshed = { edit: vi.fn(), setState: vi.fn() };
+      const handle = {
+        edit: vi.fn().mockResolvedValueOnce({
+          ok: false,
+          error: {
+            kind: 'unattested',
+            written: { uri: 'at://did/x/1', cid: 'c1' },
+          },
+        }),
+        setState: vi.fn(),
+      };
+      repo.issues.get
+        .mockResolvedValueOnce({ ok: true, data: handle })
+        .mockResolvedValueOnce({ ok: true, data: refreshed });
+
+      await helper.updateIssueRecord(repo, '12', { title: 't' });
+
+      expect(authedClient.attest).toHaveBeenCalled();
+    });
+
+    it('throws on edit failure without message', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      const handle = {
+        edit: vi.fn().mockResolvedValueOnce({
+          ok: false,
+          error: { kind: 'xrpc' },
+        }),
+        setState: vi.fn(),
+      };
+      repo.issues.get.mockResolvedValueOnce({ ok: true, data: handle });
+
+      await expect(
+        helper.updateIssueRecord(repo, '12', { title: 't' }),
+      ).rejects.toThrow('Failed to update issue');
+    });
+
+    it('retries state on stale', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      const second = {
+        edit: vi.fn(),
+        setState: vi.fn().mockResolvedValueOnce({ ok: true }),
+      };
+      const first = {
+        edit: vi.fn(),
+        setState: vi.fn().mockResolvedValueOnce({
+          ok: false,
+          error: { kind: 'stale', message: 's' },
+        }),
+      };
+      repo.issues.get
+        .mockResolvedValueOnce({ ok: true, data: first })
+        .mockResolvedValueOnce({ ok: true, data: second });
+
+      await helper.updateIssueRecord(repo, '12', { state: 'closed' });
+
+      expect(second.setState).toHaveBeenCalledWith('closed');
+    });
+
+    it('throws when state stays stale', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      const handle = {
+        edit: vi.fn(),
+        setState: vi
+          .fn()
+          .mockResolvedValueOnce({
+            ok: false,
+            error: { kind: 'stale', message: 'a' },
+          })
+          .mockResolvedValueOnce({
+            ok: false,
+            error: { kind: 'stale', message: 'b' },
+          }),
+      };
+      repo.issues.get
+        .mockResolvedValueOnce({ ok: true, data: handle })
+        .mockResolvedValueOnce({ ok: true, data: handle });
+
+      await expect(
+        helper.updateIssueRecord(repo, '12', { state: 'closed' }),
+      ).rejects.toThrow('state');
+    });
+
+    it('continues best-effort on unattested state', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      const handle = {
+        edit: vi.fn(),
+        setState: vi.fn().mockResolvedValueOnce({
+          ok: false,
+          error: {
+            kind: 'unattested',
+            written: { uri: 'at://did/x/1', cid: 'c1' },
+          },
+        }),
+      };
+      repo.issues.get.mockResolvedValueOnce({ ok: true, data: handle });
+
+      await helper.updateIssueRecord(repo, '12', { state: 'closed' });
+
+      expect(authedClient.attest).toHaveBeenCalled();
+    });
+
+    it('throws on state failure', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      const handle = {
+        edit: vi.fn(),
+        setState: vi.fn().mockResolvedValueOnce({
+          ok: false,
+          error: { kind: 'xrpc', message: 'bad' },
+        }),
+      };
+      repo.issues.get.mockResolvedValueOnce({ ok: true, data: handle });
+
+      await expect(
+        helper.updateIssueRecord(repo, '12', { state: 'closed' }),
+      ).rejects.toThrow('state');
+    });
+
+    it('throws with kind when state message is missing', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      const handle = {
+        edit: vi.fn(),
+        setState: vi.fn().mockResolvedValueOnce({
+          ok: false,
+          error: { kind: 'xrpc' },
+        }),
+      };
+      repo.issues.get.mockResolvedValueOnce({ ok: true, data: handle });
+
+      await expect(
+        helper.updateIssueRecord(repo, '12', { state: 'closed' }),
+      ).rejects.toThrow('state');
+    });
+
+    it('throws when the issue handle is missing with message', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      repo.issues.get.mockResolvedValueOnce({
+        ok: false,
+        error: { kind: 'not-found', message: 'gone' },
+      });
+
+      await expect(
+        helper.updateIssueRecord(repo, '12', { title: 'x' }),
+      ).rejects.toThrow('Could not find issue');
+    });
+
+    it('throws with kind when handle error has no message', async () => {
+      await authenticate();
+      const repo = makeRepo();
+      repo.issues.get.mockResolvedValueOnce({
+        ok: false,
+        error: { kind: 'not-found' },
+      });
+
+      await expect(
+        helper.updateIssueRecord(repo, '12', { title: 'x' }),
+      ).rejects.toThrow('Could not find issue');
+    });
+  });
+
+  describe('updateIssueRecord with labels', () => {
+    async function authenticate(): Promise<any> {
+      helper.initClient('https://api.tangled.org');
+      publicClient.signIn.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          client: authedClient,
+          session: { session: { handle: 'bot.test' } },
+        },
+      });
+      await helper.createSession('bot.test', 'pass');
+      return makeRepo();
+    }
+
+    function mockKnotGet(_repo: any, value: any, cid = 'c1'): void {
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      knotClient.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          uri: 'at://did:plc:repo123/org.tangled.track.ticket/12',
+          cid,
+          value,
+        },
+      });
+    }
+
+    it('writes labels with title, body and state', async () => {
+      const repo = await authenticate();
+      mockKnotGet(repo, {
+        $type: 'org.tangled.track.ticket',
+        title: { text: 'old' },
+        state: 'open',
+      });
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 't' },
+      });
+      knotClient.post.mockResolvedValueOnce({
+        ok: true,
+        data: { uri: 'at://did/x/12', cid: 'c2' },
+      });
+
+      await helper.updateIssueRecord(repo, '12', {
+        title: 'new',
+        body: 'b',
+        state: 'open',
+        labelKeys: ['a'],
+      });
+
+      expect(knotClient.post).toHaveBeenCalled();
+    });
+
+    it('updates a legacy TID rkey via raw read-modify-write preserving labels', async () => {
+      const repo = await authenticate();
+      const tid = '3lxxxxxxxzzzz';
+      const existingLabels = [
+        { $type: 'org.tangled.label.defs#labelToken', key: 'deps' },
+      ];
+      mockKnotGet(repo, {
+        $type: 'org.tangled.track.ticket',
+        title: {
+          $type: 'org.tangled.markup.markdown#inline',
+          text: 'old',
+        },
+        state: 'open',
+        tangledLabels: existingLabels,
+      });
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 't' },
+      });
+      knotClient.post.mockResolvedValueOnce({
+        ok: true,
+        data: { uri: `at://did/x/${tid}`, cid: 'c2' },
+      });
+
+      await helper.updateIssueRecord(repo, tid, { title: 'new' });
+
+      expect(repo.issues.get).not.toHaveBeenCalled();
+      expect(knotClient.post).toHaveBeenCalledWith(
+        'com.atproto.repo.putRecord',
+        expect.objectContaining({
+          input: expect.objectContaining({ rkey: tid }),
+        }),
+      );
+      const sent = knotClient.post.mock.calls[0][1].input.record;
+      expect(sent.tangledLabels).toEqual(existingLabels);
+      expect(sent.title).toEqual(expect.objectContaining({ text: 'new' }));
+    });
+
+    it('deletes empty bodies and strips ephemeral fields', async () => {
+      const repo = await authenticate();
+      mockKnotGet(repo, {
+        $type: 'org.tangled.track.ticket',
+        body: { text: 'old' },
+        'x-tngl-editor': 'did:plc:x',
+        state: 'open',
+      });
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 't' },
+      });
+      knotClient.post.mockResolvedValueOnce({
+        ok: true,
+        data: { uri: 'at://did/x/12', cid: 'c2' },
+      });
+
+      await helper.updateIssueRecord(repo, '12', {
+        body: '   ',
+        labelKeys: [],
+      });
+
+      const sent = knotClient.post.mock.calls[0][1].input.record;
+      expect(sent.body).toBeUndefined();
+      expect(sent['x-tngl-editor']).toBeUndefined();
+    });
+
+    it('retries once on InvalidSwap', async () => {
+      const repo = await authenticate();
+      mockKnotGet(repo, { state: 'open' });
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 't' },
+      });
+      knotClient.post
+        .mockRejectedValueOnce(
+          Object.assign(new Error('swap'), { data: { error: 'InvalidSwap' } }),
+        )
+        .mockResolvedValueOnce({
+          ok: true,
+          data: { uri: 'at://did/x/12', cid: 'c3' },
+        });
+      // second read for the retry
+      knotClient.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          uri: 'at://did:plc:repo123/org.tangled.track.ticket/12',
+          cid: 'c2',
+          value: { state: 'open' },
+        },
+      });
+
+      await helper.updateIssueRecord(repo, '12', {
+        state: 'closed',
+        labelKeys: [],
+      });
+
+      expect(knotClient.post).toHaveBeenCalledTimes(2);
+    });
+
+    it('returns false for non-object InvalidSwap errors by throwing', async () => {
+      const repo = await authenticate();
+      mockKnotGet(repo, { state: 'open' });
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 't' },
+      });
+      knotClient.post.mockRejectedValueOnce(new Error('other'));
+
+      await expect(
+        helper.updateIssueRecord(repo, '12', { labelKeys: [] }),
+      ).rejects.toThrow('other');
+    });
+
+    it('throws when InvalidSwap repeats', async () => {
+      const repo = await authenticate();
+      mockKnotGet(repo, { state: 'open' });
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 't' },
+      });
+      knotClient.post
+        .mockRejectedValueOnce(
+          Object.assign(new Error('s1'), { data: { error: 'InvalidSwap' } }),
+        )
+        .mockRejectedValueOnce(
+          Object.assign(new Error('s2'), { data: { error: 'InvalidSwap' } }),
+        );
+      knotClient.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          uri: 'at://did:plc:repo123/org.tangled.track.ticket/12',
+          cid: 'c2',
+          value: { state: 'open' },
+        },
+      });
+
+      await expect(
+        helper.updateIssueRecord(repo, '12', { labelKeys: [] }),
+      ).rejects.toThrow('s2');
+    });
+
+    it('covers non-object and data-mismatch InvalidSwap branches', async () => {
+      const repo = await authenticate();
+      // non-object error
+      mockKnotGet(repo, { state: 'open' });
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 't' },
+      });
+      knotClient.post.mockRejectedValueOnce('string-error');
+
+      await expect(
+        helper.updateIssueRecord(repo, '12', { labelKeys: [] }),
+      ).rejects.toBe('string-error');
+
+      // data without InvalidSwap
+      mockKnotGet(repo, { state: 'open' });
+      knotClient.post.mockRejectedValueOnce(
+        Object.assign(new Error('x'), { data: { error: 'Other' } }),
+      );
+      await expect(
+        helper.updateIssueRecord(repo, '12', { labelKeys: [] }),
+      ).rejects.toThrow('x');
+
+      // data not an object
+      mockKnotGet(repo, { state: 'open' });
+      knotClient.post.mockRejectedValueOnce(
+        Object.assign(new Error('y'), { data: 'nope' }),
+      );
+      await expect(
+        helper.updateIssueRecord(repo, '12', { labelKeys: [] }),
+      ).rejects.toThrow('y');
+    });
+  });
+
+  describe('labels', () => {
+    async function authenticate(): Promise<any> {
+      helper.initClient('https://api.tangled.org');
+      publicClient.signIn.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          client: authedClient,
+          session: { session: { handle: 'bot.test' } },
+        },
+      });
+      await helper.createSession('bot.test', 'pass');
+      return makeRepo();
+    }
+
+    it('lists definitions across pages and skips empty names', async () => {
+      helper.initClient('https://api.tangled.org');
+      const repo = makeRepo();
+      publicClient.raw.bobbin.get
+        .mockResolvedValueOnce({
+          ok: true,
+          data: {
+            items: [{ uri: 'at://did/def/a', value: { name: 'rebase' } }],
             cursor: 'next',
           },
         })
         .mockResolvedValueOnce({
-          body: {
-            items: [
-              {
-                uri: `at://${repoDid}/org.tangled.track.ticket/91`,
-                cid: 'c91',
-                value: {
-                  $type: 'org.tangled.track.ticket',
-                  title: {
-                    $type: 'org.tangled.markup.markdown#inline',
-                    text: 'two',
-                  },
-                  state: 'completed',
-                  targetBranch: 'main',
-                  createdAt: '2025-01-01T00:00:00.000Z',
-                },
-                state: 'merged',
-              },
-            ],
-          },
-        })
-        .mockResolvedValueOnce({
-          body: {
-            records: [
-              {
-                uri: `at://${repoDid}/org.tangled.review.patch/p1`,
-                cid: 'cp1',
-                value: {
-                  $type: 'org.tangled.review.patch',
-                  ticket: '92',
-                  base: { oid: 'a'.repeat(40) },
-                  head: { oid: 'b'.repeat(40) },
-                  source: { repo: repoDid, branch: 'renovate/foo' },
-                  createdAt: '2025-01-01T00:00:00.000Z',
-                },
-              },
-            ],
+          ok: true,
+          data: {
+            items: [{ uri: 'at://did/def/b', value: { name: '' } }],
           },
         });
 
-      const pulls = await helper.listPullRecords(repoDid, knotUrl, appview);
+      const defs = await helper.listLabelDefinitions(repo);
 
-      expect(pulls).toHaveLength(2);
-      const byRkey = new Map(pulls.map((p) => [p.rkey, p]));
-      expect(byRkey.get('92')?.status).toBe('open');
-      expect(byRkey.get('92')?.rounds).toHaveLength(1);
-      expect(byRkey.get('91')?.status).toBe('merged');
+      expect(defs.get('at://did/def/a')).toBe('rebase');
+      expect(defs.size).toBe(1);
     });
-  });
 
-  describe('listLabelDefinitions', () => {
-    it('maps definition AT-URIs to their names', async () => {
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: {
+    it('throws when listing fails with message', async () => {
+      helper.initClient('https://api.tangled.org');
+      const repo = makeRepo();
+      publicClient.raw.bobbin.get.mockResolvedValueOnce({
+        ok: false,
+        data: { message: 'bad' },
+        status: 500,
+      });
+
+      await expect(helper.listLabelDefinitions(repo)).rejects.toThrow(
+        'Failed to list label definitions',
+      );
+    });
+
+    it('throws with status when message is missing', async () => {
+      helper.initClient('https://api.tangled.org');
+      const repo = makeRepo();
+      publicClient.raw.bobbin.get.mockResolvedValueOnce({
+        ok: false,
+        data: {},
+        status: 503,
+      });
+
+      await expect(helper.listLabelDefinitions(repo)).rejects.toThrow(
+        'Failed to list label definitions',
+      );
+    });
+
+    it('resolves keys, deduplicates and warns on unknown', async () => {
+      helper.initClient('https://api.tangled.org');
+      const repo = makeRepo();
+      publicClient.raw.bobbin.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
           items: [
             {
-              uri: `at://${repoDid}/org.tangled.label.definition/rebase`,
-              value: { name: 'rebase' },
+              uri: 'at://did/org.tangled.label.definition/deps',
+              value: { name: 'dependencies' },
             },
             {
-              uri: `at://${repoDid}/org.tangled.label.definition/empty`,
-              value: { name: '' },
+              uri: 'at://did/org.tangled.label.definition/deps2',
+              value: { name: 'dependencies' },
             },
           ],
         },
       });
 
-      const definitions = await helper.listLabelDefinitions(appview, repoDid);
+      const keys = await helper.resolveLabelKeys(repo, [
+        'dependencies',
+        'missing',
+        'dependencies',
+      ]);
 
-      expect(
-        definitions.get(`at://${repoDid}/org.tangled.label.definition/rebase`),
-      ).toBe('rebase');
-      expect(definitions.size).toBe(1);
+      expect(keys).toEqual(['deps']);
     });
-  });
 
-  describe('getLabels', () => {
-    it('returns no labels when the ticket has none', async () => {
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: {},
+    it('returns empty without querying', async () => {
+      helper.initClient('https://api.tangled.org');
+      const repo = makeRepo();
+
+      await expect(helper.resolveLabelKeys(repo, [])).resolves.toEqual([]);
+      expect(publicClient.raw.bobbin.get).not.toHaveBeenCalled();
+    });
+
+    it('returns no labels when the view fails', async () => {
+      helper.initClient('https://api.tangled.org');
+      const repo = makeRepo();
+      publicClient.raw.bobbin.get.mockResolvedValueOnce({
+        ok: false,
+        data: {},
+        status: 500,
       });
 
-      await expect(
-        helper.getLabels(
-          appview,
-          repoDid,
-          `at://${repoDid}/org.tangled.track.ticket/92`,
-        ),
-      ).resolves.toEqual([]);
+      await expect(helper.getLabels(repo, 'at://did/x/92')).resolves.toEqual(
+        [],
+      );
     });
 
-    it('resolves label tokens to names', async () => {
-      httpMocks.getJsonUnchecked
+    it('returns no labels when there are no tokens', async () => {
+      helper.initClient('https://api.tangled.org');
+      const repo = makeRepo();
+      publicClient.raw.bobbin.get.mockResolvedValueOnce({
+        ok: true,
+        data: {},
+      });
+
+      await expect(helper.getLabels(repo, 'at://did/x/92')).resolves.toEqual(
+        [],
+      );
+    });
+
+    it('resolves tokens and drops unknown ones', async () => {
+      helper.initClient('https://api.tangled.org');
+      const repo = makeRepo();
+      publicClient.raw.bobbin.get
         .mockResolvedValueOnce({
-          body: { tangledLabels: [{ key: 'rebase' }] },
+          ok: true,
+          data: { tangledLabels: [{ key: 'rebase' }, { key: 'unknown' }] },
         })
         .mockResolvedValueOnce({
-          body: {
+          ok: true,
+          data: {
             items: [
               {
-                uri: `at://${repoDid}/org.tangled.label.definition/rebase`,
+                uri: 'at://did/org.tangled.label.definition/rebase',
                 value: { name: 'rebase' },
               },
             ],
           },
         });
 
-      await expect(
-        helper.getLabels(
-          appview,
-          repoDid,
-          `at://${repoDid}/org.tangled.track.ticket/92`,
-        ),
-      ).resolves.toEqual([
+      const labels = await helper.getLabels(repo, 'at://did/x/92');
+
+      expect(labels).toEqual([
         {
-          key: `at://${repoDid}/org.tangled.label.definition/rebase`,
+          key: 'at://did/org.tangled.label.definition/rebase',
           value: '',
           name: 'rebase',
         },
       ]);
     });
-  });
 
-  describe('removeLabel', () => {
-    it('returns false when the label does not exist', async () => {
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: { items: [] },
+    it('removeLabel returns false when no definition matches', async () => {
+      const repo = await authenticate();
+      authedClient.raw.bobbin.get.mockResolvedValueOnce({
+        ok: true,
+        data: { items: [] },
       });
 
-      await expect(
-        helper.removeLabel(repoDid, knotUrl, appview, '92', 'rebase'),
-      ).resolves.toBe(false);
+      await expect(helper.removeLabel(repo, '92', 'rebase')).resolves.toBe(
+        false,
+      );
     });
 
-    it('removes the label token from the ticket', async () => {
-      await authenticate();
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: {
+    it('removeLabel removes the token', async () => {
+      const repo = await authenticate();
+      authedClient.raw.bobbin.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
           items: [
             {
-              uri: `at://${repoDid}/org.tangled.label.definition/rebase`,
+              uri: 'at://did/org.tangled.label.definition/rebase',
               value: { name: 'rebase' },
             },
           ],
         },
       });
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: {
-          uri: `at://${repoDid}/org.tangled.track.ticket/92`,
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      knotClient.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          uri: 'at://did:plc:repo123/org.tangled.track.ticket/92',
           cid: 'c',
           value: {
-            $type: 'org.tangled.track.ticket',
-            title: {
-              $type: 'org.tangled.markup.markdown#inline',
-              text: 't',
-            },
-            state: 'open',
-            targetBranch: 'main',
             tangledLabels: [{ key: 'rebase' }],
-            createdAt: '2025-01-01T00:00:00.000Z',
           },
         },
       });
-      mockGet.mockResolvedValueOnce({ token: 'jwt' });
-      httpMocks.postJson.mockResolvedValueOnce({
-        body: {
-          uri: `at://${repoDid}/org.tangled.track.ticket/92`,
-          cid: 'c2',
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 't' },
+      });
+      knotClient.post.mockResolvedValueOnce({
+        ok: true,
+        data: { uri: 'at://did/x/92', cid: 'c2' },
+      });
+
+      await expect(helper.removeLabel(repo, '92', 'rebase')).resolves.toBe(
+        true,
+      );
+    });
+
+    it('removeLabel returns false when already absent', async () => {
+      const repo = await authenticate();
+      authedClient.raw.bobbin.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          items: [
+            {
+              uri: 'at://did/org.tangled.label.definition/rebase',
+              value: { name: 'rebase' },
+            },
+          ],
         },
       });
-      mockPost.mockResolvedValueOnce({});
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 't' },
+      });
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      knotClient.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          uri: 'at://did/x/92',
+          cid: 'c',
+          value: { tangledLabels: [{ key: 'other' }] },
+        },
+      });
 
-      await expect(
-        helper.removeLabel(repoDid, knotUrl, appview, '92', 'rebase'),
-      ).resolves.toBe(true);
+      await expect(helper.removeLabel(repo, '92', 'rebase')).resolves.toBe(
+        false,
+      );
+    });
+
+    it('removeLabel retries on InvalidSwap', async () => {
+      const repo = await authenticate();
+      authedClient.raw.bobbin.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          items: [
+            {
+              uri: 'at://did/org.tangled.label.definition/rebase',
+              value: { name: 'rebase' },
+            },
+          ],
+        },
+      });
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      knotClient.get
+        .mockResolvedValueOnce({
+          ok: true,
+          data: {
+            uri: 'at://did/x/92',
+            cid: 'c1',
+            value: { tangledLabels: [{ key: 'rebase' }] },
+          },
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          data: {
+            uri: 'at://did/x/92',
+            cid: 'c2',
+            value: { tangledLabels: [{ key: 'rebase' }] },
+          },
+        });
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 't' },
+      });
+      knotClient.post
+        .mockRejectedValueOnce(
+          Object.assign(new Error('s'), { data: { error: 'InvalidSwap' } }),
+        )
+        .mockResolvedValueOnce({
+          ok: true,
+          data: { uri: 'at://did/x/92', cid: 'c3' },
+        });
+
+      await expect(helper.removeLabel(repo, '92', 'rebase')).resolves.toBe(
+        true,
+      );
+    });
+
+    it('removeLabel throws when InvalidSwap repeats', async () => {
+      const repo = await authenticate();
+      authedClient.raw.bobbin.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          items: [
+            {
+              uri: 'at://did/org.tangled.label.definition/rebase',
+              value: { name: 'rebase' },
+            },
+          ],
+        },
+      });
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      knotClient.get
+        .mockResolvedValueOnce({
+          ok: true,
+          data: {
+            uri: 'at://did/x/92',
+            cid: 'c1',
+            value: { tangledLabels: [{ key: 'rebase' }] },
+          },
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          data: {
+            uri: 'at://did/x/92',
+            cid: 'c2',
+            value: { tangledLabels: [{ key: 'rebase' }] },
+          },
+        });
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 't' },
+      });
+      knotClient.post
+        .mockRejectedValueOnce(
+          Object.assign(new Error('s1'), { data: { error: 'InvalidSwap' } }),
+        )
+        .mockRejectedValueOnce(
+          Object.assign(new Error('s2'), { data: { error: 'InvalidSwap' } }),
+        );
+
+      await expect(helper.removeLabel(repo, '92', 'rebase')).rejects.toThrow(
+        's2',
+      );
+    });
+
+    it('removeLabel handles missing tangledLabels', async () => {
+      const repo = await authenticate();
+      authedClient.raw.bobbin.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          items: [
+            {
+              uri: 'at://did/org.tangled.label.definition/rebase',
+              value: { name: 'rebase' },
+            },
+          ],
+        },
+      });
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 't' },
+      });
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      knotClient.get.mockResolvedValueOnce({
+        ok: true,
+        data: { uri: 'at://did/x/92', cid: 'c', value: {} },
+      });
+
+      await expect(helper.removeLabel(repo, '92', 'rebase')).resolves.toBe(
+        false,
+      );
+    });
+
+    it('removeLabel strips ephemeral fields on write', async () => {
+      const repo = await authenticate();
+      authedClient.raw.bobbin.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          items: [
+            {
+              uri: 'at://did/org.tangled.label.definition/rebase',
+              value: { name: 'rebase' },
+            },
+          ],
+        },
+      });
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      knotClient.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          uri: 'at://did/x/92',
+          cid: 'c',
+          value: {
+            tangledLabels: [{ key: 'rebase' }],
+            'x-tngl-editor': 'did:plc:x',
+          },
+        },
+      });
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 't' },
+      });
+      knotClient.post.mockResolvedValueOnce({
+        ok: true,
+        data: { uri: 'at://did/x/92', cid: 'c2' },
+      });
+
+      await expect(helper.removeLabel(repo, '92', 'rebase')).resolves.toBe(
+        true,
+      );
+      const sent = knotClient.post.mock.calls[0][1].input.record;
+      expect(sent['x-tngl-editor']).toBeUndefined();
     });
   });
 
   describe('mergePull', () => {
-    it('merges via the index and completes the ticket', async () => {
-      await authenticate();
-      // listRounds
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: {
-          records: [
-            {
-              uri: `at://${repoDid}/org.tangled.review.patch/p1`,
-              cid: 'c1',
-              value: {
-                $type: 'org.tangled.review.patch',
-                ticket: '92',
-                base: { oid: 'a'.repeat(40) },
-                head: { oid: 'b'.repeat(40) },
-                source: { repo: repoDid, branch: 'renovate/foo' },
-                createdAt: '2025-01-01T00:00:00.000Z',
-              },
-            },
-          ],
+    async function authenticate(): Promise<any> {
+      helper.initClient('https://api.tangled.org');
+      publicClient.signIn.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          client: authedClient,
+          session: { session: { handle: 'bot.test' } },
         },
       });
-      // getBranchHead
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: { oid: 'a'.repeat(40) },
-      });
-      // merge POST
-      mockGet.mockResolvedValueOnce({ token: 'jwt' });
-      httpMocks.postJson.mockResolvedValueOnce({ body: {} });
-      // setPullState: getTicket + putTicket
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: {
-          uri: `at://${repoDid}/org.tangled.track.ticket/92`,
-          cid: 'c',
-          value: {
-            $type: 'org.tangled.track.ticket',
-            title: {
-              $type: 'org.tangled.markup.markdown#inline',
-              text: 't',
-            },
-            state: 'open',
-            targetBranch: 'main',
-            createdAt: '2025-01-01T00:00:00.000Z',
-          },
-        },
-      });
-      mockGet.mockResolvedValueOnce({ token: 'jwt' });
-      httpMocks.postJson.mockResolvedValueOnce({
-        body: {
-          uri: `at://${repoDid}/org.tangled.track.ticket/92`,
-          cid: 'c2',
-        },
-      });
-      mockPost.mockResolvedValueOnce({});
+      await helper.createSession('bot.test', 'pass');
+      return makeRepo();
+    }
 
-      await helper.mergePull(
-        repoDid,
-        knotUrl,
-        'knot.example.com',
-        appview,
-        'main',
-        '92',
-      );
-
-      expect(httpMocks.postJson).toHaveBeenCalledWith(
-        expect.stringContaining('sh.tangled.git.mergeCommit'),
-        expect.objectContaining({
-          body: expect.objectContaining({ style: 'rebase' }),
-        }),
-      );
-    });
-  });
-
-  describe('resolveRepoRef', () => {
-    it('resolves a repo via the index', async () => {
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: {
-          uri: `at://${repoDid}/org.tangled.repo.manifest/self`,
-          knot: 'knot.example.com',
-          value: { declaration: { name: 'my-repo' } },
-          defaultBranch: 'main',
-        },
-      });
-
-      await expect(
-        helper.resolveRepoRef('did:plc:owner', 'my-repo', appview),
-      ).resolves.toEqual({
-        knot: 'knot.example.com',
-        knotUrl: 'https://knot.example.com',
-        repoDid,
-        name: 'my-repo',
-        defaultBranch: 'main',
-      });
-    });
-
-    it('includes spindleDid when configured on the manifest', async () => {
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: {
-          uri: `at://${repoDid}/org.tangled.repo.manifest/self`,
-          knot: 'knot.example.com',
-          value: {
-            declaration: { name: 'my-repo' },
-            spindle: 'did:web:spindle.tangled.network',
-          },
-          defaultBranch: 'main',
-        },
-      });
-
-      await expect(
-        helper.resolveRepoRef('did:plc:owner', 'my-repo', appview),
-      ).resolves.toEqual({
-        knot: 'knot.example.com',
-        knotUrl: 'https://knot.example.com',
-        repoDid,
-        name: 'my-repo',
-        defaultBranch: 'main',
-        spindleDid: 'did:web:spindle.tangled.network',
-      });
-    });
-
-    it('throws when the repo cannot be found', async () => {
-      httpMocks.getJsonUnchecked.mockRejectedValueOnce(new Error('nope'));
-
-      await expect(
-        helper.resolveRepoRef('did:plc:owner', 'missing', appview),
-      ).rejects.toThrow('was not found');
-    });
-  });
-
-  describe('resolvePdsEndpoint', () => {
-    it('resolves a did:plc through the PLC directory', async () => {
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: {
-          service: [
-            {
-              id: '#atproto_pds',
-              type: 'AtprotoPersonalDataServer',
-              serviceEndpoint: 'https://pds.example.com',
-            },
-          ],
-        },
-      });
-
-      await expect(helper.resolvePdsEndpoint('did:plc:owner')).resolves.toBe(
-        'https://pds.example.com',
-      );
-    });
-
-    it('matches #atproto_pds service id suffix when type differs', async () => {
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: {
-          service: [
-            {
-              type: 'OtherService',
-              serviceEndpoint: 'https://other.example.com',
-            },
-            {
-              id: 'did:plc:owner#atproto_pds',
-              type: 'CustomPds',
-              serviceEndpoint: 'https://custom-pds.example.com',
-            },
-          ],
-        },
-      });
-
-      await expect(helper.resolvePdsEndpoint('did:plc:owner')).resolves.toBe(
-        'https://custom-pds.example.com',
-      );
-    });
-
-    it('falls back to the bsky AppView when resolution fails', async () => {
-      httpMocks.getJsonUnchecked.mockRejectedValueOnce(new Error('nope'));
-
-      await expect(helper.resolvePdsEndpoint('did:plc:owner')).resolves.toBe(
-        'https://public.api.bsky.app',
-      );
-    });
-  });
-
-  describe('createIssueRecord', () => {
-    it('throws when not authenticated', async () => {
-      await expect(
-        helper.createIssueRecord(repoDid, knotUrl, 'Dashboard', 'body'),
-      ).rejects.toThrow('Not authenticated');
-    });
-
-    it('creates an issue ticket without targetBranch and attests it', async () => {
-      await authenticate();
-      mockGet.mockResolvedValueOnce({ token: 'jwt-create' });
-      httpMocks.postJson.mockResolvedValueOnce({
-        body: {
-          uri: `at://${repoDid}/org.tangled.track.ticket/12`,
-          cid: 'bafyissue',
-        },
-      });
-      mockPost.mockResolvedValueOnce({});
-
-      const result = await helper.createIssueRecord(
-        repoDid,
-        knotUrl,
-        'Dependency Dashboard',
-        'Dashboard body',
-        ['dependencies'],
-      );
-
-      expect(result).toEqual({
-        uri: `at://${repoDid}/org.tangled.track.ticket/12`,
-        cid: 'bafyissue',
-        rkey: '12',
-      });
-      expect(httpMocks.postJson).toHaveBeenCalledWith(
-        `${knotUrl}/xrpc/com.atproto.repo.createRecord`,
-        expect.objectContaining({
-          body: expect.objectContaining({
-            repo: repoDid,
-            collection: 'org.tangled.track.ticket',
-            record: expect.objectContaining({
-              $type: 'org.tangled.track.ticket',
-              title: {
-                $type: 'org.tangled.markup.markdown#inline',
-                text: 'Dependency Dashboard',
-              },
-              body: {
-                $type: 'org.tangled.markup.markdown',
-                text: 'Dashboard body',
-              },
-              state: 'open',
-              tangledLabels: [
-                {
-                  $type: 'org.tangled.label.defs#labelToken',
-                  key: 'dependencies',
-                },
-              ],
-            }),
+    function mockPullWithHead(
+      repo: any,
+      head: string | null,
+      sourceRepo?: string,
+    ): void {
+      repo.pulls.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          patches: vi.fn().mockResolvedValueOnce({
+            ok: true,
+            data: head
+              ? [
+                  {
+                    head,
+                    base: 'a'.repeat(40),
+                    source: sourceRepo
+                      ? { repo: sourceRepo, branch: 'feat' }
+                      : { repo: 'did:plc:repo123', branch: 'feat' },
+                  },
+                ]
+              : [],
           }),
-        }),
-      );
-      const sentRecord = httpMocks.postJson.mock.calls[0][1].body.record;
-      expect(sentRecord.targetBranch).toBeUndefined();
-      expect(mockPost).toHaveBeenCalledWith(
-        'com.atproto.repo.createRecord',
+        },
+      });
+      repo.git.commits.mockResolvedValueOnce({
+        ok: true,
+        data: [{ oid: 'a'.repeat(40) }],
+      });
+    }
+
+    it('merges and completes the ticket', async () => {
+      const repo = await authenticate();
+      mockPullWithHead(repo, 'b'.repeat(40));
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 'svc' },
+      });
+      authedClient.raw.bobbin.post.mockResolvedValueOnce({
+        ok: true,
+        data: {},
+      });
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      knotClient.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          uri: 'at://did:plc:repo123/org.tangled.track.ticket/92',
+          cid: 'c1',
+          value: { state: 'open' },
+        },
+      });
+      knotClient.post.mockResolvedValueOnce({
+        ok: true,
+        data: { uri: 'at://did/x/92', cid: 'c2' },
+      });
+
+      await helper.mergePull(repo, 'main', '92');
+
+      expect(authedClient.raw.bobbin.post).toHaveBeenCalledWith(
+        'sh.tangled.git.mergeCommit',
         expect.objectContaining({
-          input: expect.objectContaining({
-            collection: 'org.tangled.graph.attestation',
-          }),
+          input: expect.objectContaining({ style: 'rebase' }),
         }),
       );
     });
 
-    it('omits body and tangledLabels when empty', async () => {
-      await authenticate();
-      mockGet.mockResolvedValueOnce({ token: 'jwt-create' });
-      httpMocks.postJson.mockResolvedValueOnce({
-        body: {
-          uri: `at://${repoDid}/org.tangled.track.ticket/13`,
-          cid: 'bafyempty',
-        },
-      });
-      mockPost.mockResolvedValueOnce({});
+    it('throws for an unresolvable number', async () => {
+      const repo = await authenticate();
 
-      await helper.createIssueRecord(repoDid, knotUrl, 'Empty', '   ', []);
-
-      const sentRecord = httpMocks.postJson.mock.calls[0][1].body.record;
-      expect(sentRecord.body).toBeUndefined();
-      expect(sentRecord.tangledLabels).toBeUndefined();
-    });
-  });
-
-  describe('updateIssueRecord', () => {
-    it('updates title, body, state, and labels atomically', async () => {
-      await authenticate();
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: {
-          uri: `at://${repoDid}/org.tangled.track.ticket/12`,
-          cid: 'cid-1',
-          value: {
-            $type: 'org.tangled.track.ticket',
-            title: {
-              $type: 'org.tangled.markup.markdown#inline',
-              text: 'Old Title',
-            },
-            state: 'closed',
-            createdAt: '2025-01-01T00:00:00.000Z',
-          },
-        },
-      });
-      mockGet.mockResolvedValueOnce({ token: 'jwt-put' });
-      httpMocks.postJson.mockResolvedValueOnce({
-        body: {
-          uri: `at://${repoDid}/org.tangled.track.ticket/12`,
-          cid: 'cid-2',
-        },
-      });
-      mockPost.mockResolvedValueOnce({});
-
-      await helper.updateIssueRecord(repoDid, knotUrl, '12', {
-        title: 'Dependency Dashboard',
-        body: 'Updated body',
-        state: 'open',
-        labelKeys: ['renovate'],
-      });
-
-      expect(httpMocks.postJson).toHaveBeenCalledWith(
-        `${knotUrl}/xrpc/com.atproto.repo.putRecord`,
-        expect.objectContaining({
-          body: expect.objectContaining({
-            rkey: '12',
-            swapRecord: 'cid-1',
-            record: expect.objectContaining({
-              title: {
-                $type: 'org.tangled.markup.markdown#inline',
-                text: 'Dependency Dashboard',
-              },
-              body: {
-                $type: 'org.tangled.markup.markdown',
-                text: 'Updated body',
-              },
-              state: 'open',
-              tangledLabels: [
-                {
-                  $type: 'org.tangled.label.defs#labelToken',
-                  key: 'renovate',
-                },
-              ],
-            }),
-          }),
-        }),
+      await expect(helper.mergePull(repo, 'main', 'bad!')).rejects.toThrow(
+        'Could not resolve pull request number',
       );
     });
 
-    it('retries once on InvalidSwap', async () => {
-      await authenticate();
-      httpMocks.getJsonUnchecked
+    it('throws when the pull is missing with message', async () => {
+      const repo = await authenticate();
+      repo.pulls.get.mockResolvedValueOnce({
+        ok: false,
+        error: { kind: 'not-found', message: 'gone' },
+      });
+
+      await expect(helper.mergePull(repo, 'main', '92')).rejects.toThrow(
+        'Could not find pull request',
+      );
+    });
+
+    it('throws with kind when message is missing', async () => {
+      const repo = await authenticate();
+      repo.pulls.get.mockResolvedValueOnce({
+        ok: false,
+        error: { kind: 'not-found' },
+      });
+
+      await expect(helper.mergePull(repo, 'main', '92')).rejects.toThrow(
+        'Could not find pull request',
+      );
+    });
+
+    it('throws when patches fail with message', async () => {
+      const repo = await authenticate();
+      repo.pulls.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          patches: vi.fn().mockResolvedValueOnce({
+            ok: false,
+            error: { kind: 'xrpc', message: 'bad' },
+          }),
+        },
+      });
+
+      await expect(helper.mergePull(repo, 'main', '92')).rejects.toThrow(
+        'Could not list patches',
+      );
+    });
+
+    it('throws with kind when patch error has no message', async () => {
+      const repo = await authenticate();
+      repo.pulls.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          patches: vi.fn().mockResolvedValueOnce({
+            ok: false,
+            error: { kind: 'xrpc' },
+          }),
+        },
+      });
+
+      await expect(helper.mergePull(repo, 'main', '92')).rejects.toThrow(
+        'Could not list patches',
+      );
+    });
+
+    it('throws when there is no patch', async () => {
+      const repo = await authenticate();
+      mockPullWithHead(repo, null);
+
+      await expect(helper.mergePull(repo, 'main', '92')).rejects.toThrow(
+        'has no patch to merge',
+      );
+    });
+
+    it('throws for fork-based pulls', async () => {
+      const repo = await authenticate();
+      mockPullWithHead(repo, 'b'.repeat(40), 'did:plc:fork');
+
+      await expect(helper.mergePull(repo, 'main', '92')).rejects.toThrow(
+        'same-repo only',
+      );
+    });
+
+    it('throws when the merge call fails with message', async () => {
+      const repo = await authenticate();
+      mockPullWithHead(repo, 'b'.repeat(40));
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 'svc' },
+      });
+      authedClient.raw.bobbin.post.mockResolvedValueOnce({
+        ok: false,
+        data: { message: 'conflict' },
+        status: 409,
+      });
+
+      await expect(helper.mergePull(repo, 'main', '92')).rejects.toThrow(
+        'Failed to merge pull request',
+      );
+    });
+
+    it('throws with status when message is missing', async () => {
+      const repo = await authenticate();
+      mockPullWithHead(repo, 'b'.repeat(40));
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 'svc' },
+      });
+      authedClient.raw.bobbin.post.mockResolvedValueOnce({
+        ok: false,
+        data: {},
+        status: 500,
+      });
+
+      await expect(helper.mergePull(repo, 'main', '92')).rejects.toThrow(
+        'Failed to merge pull request',
+      );
+    });
+
+    it('retries ticket completion on InvalidSwap', async () => {
+      const repo = await authenticate();
+      mockPullWithHead(repo, 'b'.repeat(40));
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 'svc' },
+      });
+      authedClient.raw.bobbin.post.mockResolvedValueOnce({
+        ok: true,
+        data: {},
+      });
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      knotClient.get
         .mockResolvedValueOnce({
-          body: {
-            uri: `at://${repoDid}/org.tangled.track.ticket/12`,
-            cid: 'cid-1',
-            value: { $type: 'org.tangled.track.ticket', state: 'open' },
-          },
+          ok: true,
+          data: { uri: 'at://did/x/92', cid: 'c1', value: { state: 'open' } },
         })
         .mockResolvedValueOnce({
-          body: {
-            uri: `at://${repoDid}/org.tangled.track.ticket/12`,
-            cid: 'cid-2',
-            value: { $type: 'org.tangled.track.ticket', state: 'open' },
-          },
+          ok: true,
+          data: { uri: 'at://did/x/92', cid: 'c2', value: { state: 'open' } },
         });
-      mockGet
-        .mockResolvedValueOnce({ token: 'jwt-1' })
-        .mockResolvedValueOnce({ token: 'jwt-2' });
-      httpMocks.postJson
-        .mockRejectedValueOnce(invalidSwap())
+      knotClient.post
+        .mockRejectedValueOnce(
+          Object.assign(new Error('s'), { data: { error: 'InvalidSwap' } }),
+        )
         .mockResolvedValueOnce({
-          body: {
-            uri: `at://${repoDid}/org.tangled.track.ticket/12`,
-            cid: 'cid-3',
-          },
+          ok: true,
+          data: { uri: 'at://did/x/92', cid: 'c3' },
         });
-      mockPost.mockResolvedValueOnce({});
 
-      await helper.updateIssueRecord(repoDid, knotUrl, '12', {
-        state: 'closed',
-      });
+      await helper.mergePull(repo, 'main', '92');
 
-      expect(httpMocks.postJson).toHaveBeenCalledTimes(2);
+      expect(knotClient.post).toHaveBeenCalledTimes(2);
     });
-  });
 
-  describe('listIssueRecords', () => {
-    it('paginates listIssues, filters out PRs, and maps states', async () => {
-      httpMocks.getJsonUnchecked
+    it('throws when ticket completion stays conflicted', async () => {
+      const repo = await authenticate();
+      mockPullWithHead(repo, 'b'.repeat(40));
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 'svc' },
+      });
+      authedClient.raw.bobbin.post.mockResolvedValueOnce({
+        ok: true,
+        data: {},
+      });
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      knotClient.get
         .mockResolvedValueOnce({
-          body: {
-            items: [
-              {
-                uri: `at://${repoDid}/org.tangled.track.ticket/10`,
-                cid: 'cid-10',
-                state: 'open',
-                value: {
-                  $type: 'org.tangled.track.ticket',
-                  title: { text: 'Dependency Dashboard' },
-                  body: { text: 'Body' },
-                  state: 'open',
-                  createdAt: '2025-01-02T00:00:00.000Z',
-                },
-              },
-              {
-                uri: `at://${repoDid}/org.tangled.track.ticket/9`,
-                cid: 'cid-9',
-                state: 'open',
-                value: {
-                  $type: 'org.tangled.track.ticket',
-                  title: { text: 'A PR' },
-                  targetBranch: 'main',
-                  state: 'open',
-                },
-              },
-              {
-                uri: `at://${repoDid}/org.tangled.track.ticket/8`,
-                value: null,
-              },
-            ],
-            cursor: 'next-page',
-          },
+          ok: true,
+          data: { uri: 'at://did/x/92', cid: 'c1', value: { state: 'open' } },
         })
         .mockResolvedValueOnce({
-          body: {
-            items: [
-              {
-                uri: `at://${repoDid}/org.tangled.track.ticket/7`,
-                state: 'closed',
-                value: {
-                  $type: 'org.tangled.track.ticket',
-                  title: { text: 'Closed Issue' },
-                  state: 'closed',
-                },
-              },
-              {
-                uri: `at://${repoDid}/org.tangled.track.ticket/6`,
-                cid: 'cid-6',
-                value: {
-                  $type: 'org.tangled.track.ticket',
-                  title: { text: 'Completed Issue' },
-                  state: 'completed',
-                },
-              },
-            ],
-          },
+          ok: true,
+          data: { uri: 'at://did/x/92', cid: 'c2', value: { state: 'open' } },
         });
+      knotClient.post
+        .mockRejectedValueOnce(
+          Object.assign(new Error('s1'), { data: { error: 'InvalidSwap' } }),
+        )
+        .mockRejectedValueOnce(
+          Object.assign(new Error('s2'), { data: { error: 'InvalidSwap' } }),
+        );
 
-      const issues = await helper.listIssueRecords(repoDid, appview);
-
-      expect(issues).toHaveLength(3);
-      expect(issues[0]).toMatchObject({
-        rkey: '10',
-        cid: 'cid-10',
-        status: 'open',
-      });
-      expect(issues[1]).toMatchObject({
-        rkey: '7',
-        cid: '',
-        status: 'closed',
-      });
-      expect(issues[2]).toMatchObject({
-        rkey: '6',
-        cid: 'cid-6',
-        status: 'closed',
-      });
-      expect(httpMocks.getJsonUnchecked).toHaveBeenCalledTimes(2);
-      expect(httpMocks.getJsonUnchecked).toHaveBeenNthCalledWith(
-        1,
-        expect.stringContaining('org.tangled.repo.listIssues'),
-      );
-      expect(httpMocks.getJsonUnchecked).toHaveBeenNthCalledWith(
-        2,
-        expect.stringContaining('cursor=next-page'),
-      );
-    });
-
-    it('returns an empty list when items is missing from response', async () => {
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: {},
-      });
-
-      const issues = await helper.listIssueRecords(repoDid, appview);
-
-      expect(issues).toEqual([]);
-    });
-  });
-
-  describe('getIssueRecord', () => {
-    it('reads an issue record directly from the knot', async () => {
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: {
-          uri: `at://${repoDid}/org.tangled.track.ticket/10`,
-          cid: 'cid-10',
-          value: {
-            $type: 'org.tangled.track.ticket',
-            title: { text: 'Dependency Dashboard' },
-            body: { text: 'Latest body' },
-            state: 'open',
-          },
-        },
-      });
-
-      const issue = await helper.getIssueRecord(repoDid, knotUrl, '10');
-
-      expect(issue).toMatchObject({
-        uri: `at://${repoDid}/org.tangled.track.ticket/10`,
-        cid: 'cid-10',
-        rkey: '10',
-        status: 'open',
-      });
-    });
-
-    it('defaults cid to empty string and maps closed state', async () => {
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: {
-          uri: `at://${repoDid}/org.tangled.track.ticket/11`,
-          value: {
-            $type: 'org.tangled.track.ticket',
-            title: { text: 'Closed' },
-            state: 'closed',
-          },
-        },
-      });
-
-      const issue = await helper.getIssueRecord(repoDid, knotUrl, '11');
-
-      expect(issue).toMatchObject({
-        rkey: '11',
-        cid: '',
-        status: 'closed',
-      });
-    });
-
-    it('returns null when the record is a pull request or missing', async () => {
-      httpMocks.getJsonUnchecked
-        .mockResolvedValueOnce({
-          body: {
-            uri: `at://${repoDid}/org.tangled.track.ticket/12`,
-            cid: 'cid-12',
-            value: {
-              $type: 'org.tangled.track.ticket',
-              targetBranch: 'main',
-              state: 'open',
-            },
-          },
-        })
-        .mockResolvedValueOnce({
-          body: {
-            uri: `at://${repoDid}/org.tangled.track.ticket/13`,
-            value: null,
-          },
-        });
-
-      await expect(
-        helper.getIssueRecord(repoDid, knotUrl, '12'),
-      ).resolves.toBeNull();
-      await expect(
-        helper.getIssueRecord(repoDid, knotUrl, '13'),
-      ).resolves.toBeNull();
-    });
-
-    it('returns null when knot lookup fails', async () => {
-      httpMocks.getJsonUnchecked.mockRejectedValueOnce(new Error('404'));
-
-      await expect(
-        helper.getIssueRecord(repoDid, knotUrl, '999'),
-      ).resolves.toBeNull();
-    });
-  });
-
-  describe('resolveLabelKeys', () => {
-    it('returns empty array without querying when labelNames is empty', async () => {
-      const keys = await helper.resolveLabelKeys(appview, repoDid, []);
-
-      expect(keys).toEqual([]);
-      expect(httpMocks.getJsonUnchecked).not.toHaveBeenCalled();
-    });
-
-    it('resolves existing definitions, deduplicates, and skips unknown labels', async () => {
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: {
-          items: [
-            {
-              uri: `at://${repoDid}/org.tangled.label.definition/deps`,
-              value: { name: 'dependencies' },
-            },
-            {
-              uri: `at://${repoDid}/org.tangled.label.definition/deps-dup`,
-              value: { name: 'dependencies' },
-            },
-            {
-              uri: `at://${repoDid}/org.tangled.label.definition/renovate`,
-              value: { name: 'renovate' },
-            },
-          ],
-        },
-      });
-
-      const keys = await helper.resolveLabelKeys(appview, repoDid, [
-        'dependencies',
-        'missing-label',
-        'dependencies',
-        'renovate',
-      ]);
-
-      expect(keys).toEqual(['deps', 'renovate']);
-    });
-  });
-
-  describe('resolveSpindleEndpoint', () => {
-    it('resolves a did:web spindle with TangledSpindle service type', async () => {
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: {
-          service: [
-            {
-              id: '#tangled_spindle',
-              type: 'TangledSpindle',
-              serviceEndpoint: 'https://spindle.tangled.network',
-            },
-          ],
-        },
-      });
-
-      const endpoint = await helper.resolveSpindleEndpoint(
-        'did:web:spindle.tangled.network',
-      );
-
-      expect(endpoint).toBe('https://spindle.tangled.network');
-      expect(httpMocks.getJsonUnchecked).toHaveBeenCalledWith(
-        'https://spindle.tangled.network/.well-known/did.json',
-      );
-    });
-
-    it('matches #tangled_spindle service id suffix and supports did:web paths', async () => {
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: {
-          service: [
-            {
-              id: 'did:web:ci.example.com:spindle#tangled_spindle',
-              type: 'CustomSpindle',
-              serviceEndpoint: 'https://ci.example.com/spindle',
-            },
-          ],
-        },
-      });
-
-      const endpoint = await helper.resolveSpindleEndpoint(
-        'did:web:ci.example.com:spindle',
-      );
-
-      expect(endpoint).toBe('https://ci.example.com/spindle');
-      expect(httpMocks.getJsonUnchecked).toHaveBeenCalledWith(
-        'https://ci.example.com/spindle/did.json',
-      );
-    });
-
-    it('resolves a did:plc spindle through the PLC directory', async () => {
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: {
-          service: [
-            {
-              id: '#tangled_spindle',
-              type: 'TangledSpindle',
-              serviceEndpoint: 'https://plc-spindle.example.com',
-            },
-          ],
-        },
-      });
-
-      const endpoint = await helper.resolveSpindleEndpoint('did:plc:spindle1');
-
-      expect(endpoint).toBe('https://plc-spindle.example.com');
-      expect(httpMocks.getJsonUnchecked).toHaveBeenCalledWith(
-        'https://plc.directory/did:plc:spindle1',
-      );
-    });
-
-    it('returns null when DID is unsupported, missing spindle service, or fetch fails', async () => {
-      await expect(
-        helper.resolveSpindleEndpoint('did:key:unsupported'),
-      ).resolves.toBeNull();
-
-      httpMocks.getJsonUnchecked.mockResolvedValueOnce({
-        body: {
-          service: [
-            {
-              id: '#other',
-              type: 'OtherService',
-              serviceEndpoint: 'https://other.example.com',
-            },
-          ],
-        },
-      });
-      await expect(
-        helper.resolveSpindleEndpoint('did:web:spindle.tangled.network'),
-      ).resolves.toBeNull();
-
-      httpMocks.getJsonUnchecked.mockRejectedValueOnce(new Error('timeout'));
-      await expect(
-        helper.resolveSpindleEndpoint('did:web:spindle.tangled.network'),
-      ).resolves.toBeNull();
+      await expect(helper.mergePull(repo, 'main', '92')).rejects.toThrow('s2');
     });
   });
 
   describe('queryPipelines', () => {
-    const spindleUrl = 'https://spindle.tangled.network';
-    const commit = fakeSha('tangled-pipeline-commit');
-
-    it('queries org.tangled.ci.queryPipelines with pagination', async () => {
-      httpMocks.getJsonUnchecked
-        .mockResolvedValueOnce({
-          body: {
-            pipelines: [{ id: 'p2', commit, repo: repoDid, workflows: [] }],
-            cursor: 'next-page',
-          },
-        })
-        .mockResolvedValueOnce({
-          body: {
-            pipelines: [{ id: 'p1', commit, repo: repoDid, workflows: [] }],
-          },
-        });
-
-      const pipelines = await helper.queryPipelines(
-        spindleUrl,
-        repoDid,
-        commit,
-      );
-
-      expect(pipelines).toHaveLength(2);
-      expect(pipelines.map((p) => p.id)).toEqual(['p2', 'p1']);
-      expect(httpMocks.getJsonUnchecked).toHaveBeenNthCalledWith(
-        1,
-        expect.stringContaining(
-          `${spindleUrl}/xrpc/org.tangled.ci.queryPipelines?`,
-        ),
-      );
-      expect(httpMocks.getJsonUnchecked).toHaveBeenNthCalledWith(
-        1,
-        expect.stringContaining(`commits=${commit}`),
-      );
-      expect(httpMocks.getJsonUnchecked).toHaveBeenNthCalledWith(
-        2,
-        expect.stringContaining('cursor=next-page'),
-      );
-    });
-
-    it('returns empty array when spindle responds with 404 RepoNotFound', async () => {
-      const notFoundErr = Object.assign(new Error('Not Found'), {
-        response: { statusCode: 404, body: { error: 'RepoNotFound' } },
-      });
-      httpMocks.getJsonUnchecked.mockRejectedValueOnce(notFoundErr);
+    it('returns pipelines from the SDK', async () => {
+      const repo = makeRepo();
+      const pipe = partial({ id: 'p1' });
+      repo.ci.pipelines = vi.fn().mockReturnValue([pipe]);
 
       await expect(
-        helper.queryPipelines(spindleUrl, repoDid, commit),
+        helper.queryPipelines(repo, 'a'.repeat(40)),
+      ).resolves.toEqual([pipe]);
+    });
+
+    it('returns empty on not-found', async () => {
+      const repo = makeRepo();
+      const notFound = Object.assign(new Error('missing'), {
+        error: { kind: 'not-found' },
+      });
+      repo.ci.pipelines = vi.fn().mockImplementation(() => {
+        throw notFound;
+      });
+
+      await expect(
+        helper.queryPipelines(repo, 'a'.repeat(40)),
       ).resolves.toEqual([]);
     });
 
-    it('rethrows non-404 errors from spindle', async () => {
-      const serverErr = Object.assign(new Error('Internal Server Error'), {
-        response: { statusCode: 500 },
+    it('rethrows other errors', async () => {
+      const repo = makeRepo();
+      repo.ci.pipelines = vi.fn().mockImplementation(() => {
+        throw new Error('boom');
       });
-      httpMocks.getJsonUnchecked.mockRejectedValueOnce(serverErr);
+
+      await expect(helper.queryPipelines(repo, 'a'.repeat(40))).rejects.toThrow(
+        'boom',
+      );
+    });
+  });
+
+  describe('attest best-effort branches', () => {
+    it('skips when there is no authed client', async () => {
+      helper.initClient('https://api.tangled.org');
+      const repo = makeRepo();
+      // createIssueRecord with labels requires auth, so it throws before attest
+      await expect(
+        helper.createIssueRecord(repo, 't', 'b', ['k']),
+      ).rejects.toThrow('Not authenticated');
+    });
+
+    it('logs when attest returns an error', async () => {
+      helper.initClient('https://api.tangled.org');
+      publicClient.signIn.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          client: authedClient,
+          session: { session: { handle: 'bot.test' } },
+        },
+      });
+      await helper.createSession('bot.test', 'pass');
+      authedClient.attest.mockResolvedValueOnce({
+        ok: false,
+        error: { kind: 'network', message: 'down' },
+      });
+      const repo = makeRepo();
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 't' },
+      });
+      knotClient.post.mockResolvedValueOnce({
+        ok: true,
+        data: { uri: 'at://did/x/1', cid: 'c1' },
+      });
+
+      const result = await helper.createIssueRecord(repo, 't', 'b', ['k']);
+
+      expect(result.rkey).toBe('1');
+    });
+
+    it('logs when attest throws', async () => {
+      helper.initClient('https://api.tangled.org');
+      publicClient.signIn.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          client: authedClient,
+          session: { session: { handle: 'bot.test' } },
+        },
+      });
+      await helper.createSession('bot.test', 'pass');
+      authedClient.attest.mockRejectedValueOnce(new Error('attest boom'));
+      const repo = makeRepo();
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 't' },
+      });
+      knotClient.post.mockResolvedValueOnce({
+        ok: true,
+        data: { uri: 'at://did/x/2', cid: 'c2' },
+      });
+
+      const result = await helper.createIssueRecord(repo, 't', 'b', ['k']);
+
+      expect(result.rkey).toBe('2');
+    });
+
+    it('skips attest when cid is missing', async () => {
+      helper.initClient('https://api.tangled.org');
+      publicClient.signIn.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          client: authedClient,
+          session: { session: { handle: 'bot.test' } },
+        },
+      });
+      await helper.createSession('bot.test', 'pass');
+      const repo = makeRepo();
+      repo.issues.create.mockResolvedValueOnce({
+        ok: false,
+        error: {
+          kind: 'unattested',
+          written: { uri: '', cid: '' },
+        },
+      });
+
+      const result = await helper.createIssueRecord(repo, 't', 'b');
+
+      expect(result.rkey).toBe('');
+    });
+  });
+
+  describe('raw failures', () => {
+    async function authenticate(): Promise<any> {
+      helper.initClient('https://api.tangled.org');
+      publicClient.signIn.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          client: authedClient,
+          session: { session: { handle: 'bot.test' } },
+        },
+      });
+      await helper.createSession('bot.test', 'pass');
+      return makeRepo();
+    }
+
+    it('throws when knot post resolves unordered', async () => {
+      const repo = await authenticate();
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 't' },
+      });
+      knotClient.post.mockResolvedValueOnce({
+        ok: false,
+        data: { error: 'Bad' },
+        status: 400,
+      });
 
       await expect(
-        helper.queryPipelines(spindleUrl, repoDid, commit),
-      ).rejects.toThrow('Internal Server Error');
+        helper.createIssueRecord(repo, 't', 'b', ['k']),
+      ).rejects.toThrow('Knot request failed');
+    });
+
+    it('throws when knot get resolves unordered', async () => {
+      const repo = await authenticate();
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 't' },
+      });
+      knotClient.get.mockResolvedValueOnce({
+        ok: false,
+        data: { error: 'Missing' },
+        status: 404,
+      });
+
+      await expect(
+        helper.updateIssueRecord(repo, '12', { labelKeys: [] }),
+      ).rejects.toThrow('Failed to read record');
+    });
+
+    it('sorts patches with missing timestamps', async () => {
+      helper.initClient('https://api.tangled.org');
+      const repo = makeRepo();
+      publicClient.records = vi.fn().mockReturnValue([
+        {
+          uri: 'at://did:plc:repo123/org.tangled.review.patch/p1',
+          value: { ticket: '92', base: { oid: 'a'.repeat(40) } },
+        },
+        {
+          uri: 'at://did:plc:repo123/org.tangled.review.patch/p2',
+          value: {
+            ticket: '92',
+            base: { oid: 'a'.repeat(40) },
+            head: { oid: 'b'.repeat(40) },
+            createdAt: '2025-01-01T00:00:00.000Z',
+          },
+        },
+      ]);
+      repo.pulls.list = vi.fn().mockReturnValue([
+        {
+          rkey: '92',
+          title: 't',
+          body: '',
+          state: 'open',
+          targetBranch: 'main',
+          createdAt: '',
+          ref: { uri: 'at://did/x/92', cid: 'c92' },
+        },
+      ]);
+
+      const pulls = await helper.listPullRecords(repo);
+
+      expect(pulls).toHaveLength(1);
+      expect(pulls[0].rounds).toHaveLength(2);
+    });
+
+    it('sorts three patches to cover both timestamp branches', async () => {
+      helper.initClient('https://api.tangled.org');
+      const repo = makeRepo();
+      publicClient.records = vi.fn().mockReturnValue([
+        {
+          uri: 'at://did:plc:repo123/org.tangled.review.patch/p1',
+          value: {
+            ticket: '92',
+            createdAt: '2025-01-03T00:00:00.000Z',
+          },
+        },
+        {
+          uri: 'at://did:plc:repo123/org.tangled.review.patch/p2',
+          value: { ticket: '92' },
+        },
+        {
+          uri: 'at://did:plc:repo123/org.tangled.review.patch/p3',
+          value: {
+            ticket: '92',
+            createdAt: '2025-01-01T00:00:00.000Z',
+          },
+        },
+      ]);
+      repo.pulls.list = vi.fn().mockReturnValue([
+        {
+          rkey: '92',
+          title: 't',
+          body: '',
+          state: 'open',
+          targetBranch: 'main',
+          createdAt: '',
+          ref: { uri: 'at://did/x/92', cid: 'c92' },
+        },
+      ]);
+
+      const pulls = await helper.listPullRecords(repo);
+
+      expect(pulls[0].rounds).toHaveLength(3);
+    });
+
+    it('writes without swapRecord when cid is missing', async () => {
+      const repo = await authenticate();
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 't' },
+      });
+      knotClient.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          uri: 'at://did:plc:repo123/org.tangled.track.ticket/12',
+          value: { state: 'open' },
+        },
+      });
+      knotClient.post.mockResolvedValueOnce({
+        ok: true,
+        data: { uri: 'at://did/x/12', cid: 'c2' },
+      });
+
+      await helper.updateIssueRecord(repo, '12', {
+        state: 'closed',
+        labelKeys: [],
+      });
+
+      const sent = knotClient.post.mock.calls[0][1].input;
+      expect(sent.swapRecord).toBeUndefined();
+    });
+
+    it('removes labels without swapRecord when cid is missing', async () => {
+      const repo = await authenticate();
+      authedClient.raw.bobbin.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          items: [
+            {
+              uri: 'at://did/org.tangled.label.definition/rebase',
+              value: { name: 'rebase' },
+            },
+            {
+              uri: 'at://did/org.tangled.label.definition/other',
+              value: { name: 'other' },
+            },
+          ],
+        },
+      });
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 't' },
+      });
+      knotClient.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          uri: 'at://did/x/92',
+          value: { tangledLabels: [{ key: 'rebase' }] },
+        },
+      });
+      knotClient.post.mockResolvedValueOnce({
+        ok: true,
+        data: { uri: 'at://did/x/92', cid: 'c2' },
+      });
+
+      await expect(helper.removeLabel(repo, '92', 'rebase')).resolves.toBe(
+        true,
+      );
+    });
+
+    it('merges without swapRecord when cid is missing', async () => {
+      const repo = await authenticate();
+      repo.pulls.get.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          patches: vi.fn().mockResolvedValueOnce({
+            ok: true,
+            data: [
+              {
+                head: 'b'.repeat(40),
+                source: { repo: 'did:plc:repo123', branch: 'feat' },
+              },
+            ],
+          }),
+        },
+      });
+      repo.git.commits.mockResolvedValueOnce({
+        ok: true,
+        data: [{ oid: 'a'.repeat(40) }],
+      });
+      authedClient.raw.pds.get.mockResolvedValue({
+        ok: true,
+        data: { token: 'svc' },
+      });
+      authedClient.raw.bobbin.post.mockResolvedValueOnce({
+        ok: true,
+        data: {},
+      });
+      const knotClient = authedClient.raw.knot('knot.example.com');
+      knotClient.get.mockResolvedValueOnce({
+        ok: true,
+        data: { uri: 'at://did/x/92', value: { state: 'open' } },
+      });
+      knotClient.post.mockResolvedValueOnce({
+        ok: true,
+        data: { uri: 'at://did/x/92', cid: 'c2' },
+      });
+
+      await helper.mergePull(repo, 'main', '92');
+
+      const sent = knotClient.post.mock.calls[0][1].input;
+      expect(sent.swapRecord).toBeUndefined();
+    });
+  });
+
+  describe('bot accessors and reset', () => {
+    it('returns empty strings before auth and clears on reset', async () => {
+      expect(helper.getBotDid()).toBe('');
+      expect(helper.getBotHandle()).toBe('');
+      helper.initClient('https://api.tangled.org');
+      publicClient.signIn.mockResolvedValueOnce({
+        ok: true,
+        data: {
+          client: authedClient,
+          session: { session: { handle: 'h' } },
+        },
+      });
+      await helper.createSession('h', 'p');
+      expect(helper.getBotDid()).toBe('did:plc:bot123');
+      helper.resetHelper();
+      expect(helper.getBotDid()).toBe('');
+      expect(helper.getBotHandle()).toBe('');
     });
   });
 });

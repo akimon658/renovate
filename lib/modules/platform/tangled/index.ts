@@ -86,38 +86,12 @@ export function resetPlatform(): void {
   helper.resetHelper();
 }
 
-async function resolveSpindleUrl(): Promise<string | null> {
-  if (!config.spindleDid) {
-    return null;
-  }
-  if (config.spindleUrl !== undefined) {
-    return config.spindleUrl;
-  }
-  const url = await helper.resolveSpindleEndpoint(config.spindleDid);
-  if (!url) {
-    logger.warn(
-      { spindleDid: config.spindleDid },
-      'Could not resolve Tangled spindle endpoint',
-    );
-  }
-  config.spindleUrl = url;
-  return url;
-}
-
 async function getCommitPipelines(commit: string): Promise<TangledPipeline[]> {
   const cached = commitToPipelines.get(commit);
   if (cached) {
     return cached;
   }
-  const spindleUrl = await resolveSpindleUrl();
-  if (!spindleUrl) {
-    return [];
-  }
-  const pipelines = await helper.queryPipelines(
-    spindleUrl,
-    config.repoDid,
-    commit,
-  );
+  const pipelines = await helper.queryPipelines(config.repo!, commit);
   commitToPipelines.set(commit, pipelines);
   return pipelines;
 }
@@ -186,9 +160,7 @@ async function buildPrCache(pulls: TangledPull[]): Promise<Pr[]> {
       .map(async (pr) => {
         const uri = prNumberToUri.get(pr.number)!;
         try {
-          const labels = coerceArray(
-            await helper.getLabels(defaults.appview, config.repoDid, uri),
-          );
+          const labels = coerceArray(await helper.getLabels(config.repo!, uri));
           prNumberToLabels.set(pr.number, labels);
           pr.labels = labels.map((label) => label.name);
         } catch (err) {
@@ -258,11 +230,12 @@ const platform: Platform = {
       );
     }
 
-    // Resolve the bot account's handle to its PDS, so no PDS config is needed
-    let sessionInfo: { did: string; handle: string; pdsUrl: string };
+    // Initialize the SDK client for the configured appview, then sign in
+    // when credentials are provided.
+    helper.initClient(defaults.appview);
+    let sessionInfo: { did: string; handle: string };
     try {
-      const { pdsUrl } = await helper.resolvePdsForHandle(username);
-      sessionInfo = await helper.createSession(pdsUrl, username, password);
+      sessionInfo = await helper.createSession(username, password);
     } catch (err) {
       logger.debug({ err }, 'Error authenticating with AT Protocol PDS');
       throw new Error('Init: Authentication failure');
@@ -294,12 +267,7 @@ const platform: Platform = {
     }
 
     const ref = branchOrTag ?? config.defaultBranch;
-    return await helper.getBlob(
-      config.repoDid,
-      ref,
-      fileName,
-      defaults.appview,
-    );
+    return await helper.getRawFile(config.repo!, fileName, ref);
   },
 
   async getJsonFile(
@@ -336,44 +304,22 @@ const platform: Platform = {
     const [ownerHandle, repoName] = parts;
     config.repoName = repoName;
 
-    // Resolve owner handle → DID
-    const ownerDid = await helper.resolveHandle(ownerHandle);
-    config.ownerDid = ownerDid;
+    // Resolve the repository via the SDK index.
+    const repo = await helper.getRepo(ownerHandle, repoName);
+    config.repo = repo;
+    config.repoDid = repo.did;
+    config.knotHost = repo.knot.origin;
 
-    // Resolve the repository via the index
-    const repoRef = await helper.resolveRepoRef(
-      ownerDid,
-      repoName,
-      defaults.appview,
-    );
-    config.knotHost = repoRef.knot;
-    config.knotUrl = repoRef.knotUrl;
-    config.spindleDid = repoRef.spindleDid;
-
-    // The index API only accepts a repo DID, so we cannot continue without one
-    if (!repoRef.repoDid) {
-      throw new Error(`Could not determine repo DID for ${repository}`);
-    }
-    config.repoDid = repoRef.repoDid;
-
-    // Get the default branch (prefer the value from repo resolution)
-    if (repoRef.defaultBranch) {
-      config.defaultBranch = repoRef.defaultBranch;
-    } else {
-      const branchInfo = await helper.getDefaultBranch(
-        config.repoDid,
-        defaults.appview,
-      );
-      config.defaultBranch = branchInfo.name;
-    }
+    // Get the default branch.
+    const branchInfo = await helper.getDefaultBranch(repo);
+    config.defaultBranch = branchInfo.name;
 
     logger.debug(
       {
         repository,
-        ownerDid,
         repoDid: config.repoDid,
         knotHost: config.knotHost,
-        spindleDid: config.spindleDid,
+        spindle: repo.spindle?.origin,
         defaultBranch: config.defaultBranch,
       },
       'Tangled repo initialized',
@@ -411,11 +357,7 @@ const platform: Platform = {
       return cachedPrList;
     }
 
-    const pulls = await helper.listPullRecords(
-      config.repoDid,
-      config.knotUrl,
-      defaults.appview,
-    );
+    const pulls = await helper.listPullRecords(config.repo!);
     cachedPrList = await buildPrCache(pulls);
     logger.debug(
       `Retrieved ${cachedPrList.length} PRs for ${config.repository}`,
@@ -467,24 +409,22 @@ const platform: Platform = {
       `Creating pull request: ${prTitle} (${sourceBranch} => ${targetBranch})`,
     );
 
-    // Resolve both branch heads from the index, then the merge base.
+    // Resolve both branch heads, then the merge base.
     // The knot fetches the head itself on submitPatch, so the branch must
     // already be pushed.
     const [sourceHead, targetHead] = await Promise.all([
-      helper.getBranchHead(config.repoDid, sourceBranch, defaults.appview),
-      helper.getBranchHead(config.repoDid, targetBranch, defaults.appview),
+      helper.getBranchHead(config.repo!, sourceBranch),
+      helper.getBranchHead(config.repo!, targetBranch),
     ]);
     const base = await helper.getMergeBase(
-      config.repoDid,
+      config.repo!,
       targetHead,
       sourceHead,
-      defaults.appview,
     );
 
-    // Create the ticket and its first round on the knot.
+    // Create the ticket and its first round.
     const result = await helper.createPullRecord(
-      config.repoDid,
-      config.knotUrl,
+      config.repo!,
       targetBranch,
       sourceBranch,
       sourceHead,
@@ -537,9 +477,7 @@ const platform: Platform = {
       return;
     }
 
-    // Update title/body/state with a single read-modify-write so a
-    // concurrent InvalidSwap retry cannot leave a half-updated ticket
-    // (e.g. "- autoclosed" title with state still open).
+    // Update title/body/state via the SDK, retrying once on stale reads.
     const updates: {
       title?: string;
       body?: string;
@@ -560,12 +498,7 @@ const platform: Platform = {
       updates.body !== undefined ||
       updates.state !== undefined
     ) {
-      await helper.updatePullRecord(
-        config.repoDid,
-        config.knotUrl,
-        rkey,
-        updates,
-      );
+      await helper.updatePullRecord(config.repo!, number, updates);
     }
 
     // Invalidate cache
@@ -603,9 +536,7 @@ const platform: Platform = {
 
     try {
       const result = await helper.resubmitPull(
-        config.repoDid,
-        config.knotUrl,
-        defaults.appview,
+        config.repo!,
         pr.targetBranch!,
         pr.sourceBranch,
         rkey,
@@ -645,14 +576,7 @@ const platform: Platform = {
       }
 
       // Merge via the index (rebase), then mark the ticket completed
-      await helper.mergePull(
-        config.repoDid,
-        config.knotUrl,
-        config.knotHost,
-        defaults.appview,
-        pr.targetBranch!,
-        rkey,
-      );
+      await helper.mergePull(config.repo!, pr.targetBranch!, rkey);
 
       // Invalidate cache
       cachedPrList = null;
@@ -731,13 +655,7 @@ const platform: Platform = {
     }
 
     try {
-      const removed = await helper.removeLabel(
-        config.repoDid,
-        config.knotUrl,
-        defaults.appview,
-        rkey,
-        label,
-      );
+      const removed = await helper.removeLabel(config.repo!, rkey, label);
       if (removed) {
         prNumberToLabels.set(
           number,
@@ -756,10 +674,7 @@ const platform: Platform = {
       return cachedIssueList;
     }
 
-    const tangledIssues = await helper.listIssueRecords(
-      config.repoDid,
-      defaults.appview,
-    );
+    const tangledIssues = await helper.listIssueRecords(config.repo!);
     issueNumberToRkey.clear();
     const issues: Issue[] = [];
     for (const tangledIssue of tangledIssues) {
@@ -786,11 +701,7 @@ const platform: Platform = {
     }
 
     const rkey = resolveIssueRkey(number);
-    const tangledIssue = await helper.getIssueRecord(
-      config.repoDid,
-      config.knotUrl,
-      rkey,
-    );
+    const tangledIssue = await helper.getIssueRecord(config.repo!, rkey);
     if (!tangledIssue) {
       return null;
     }
@@ -839,11 +750,7 @@ const platform: Platform = {
 
       let labelKeys: string[] | undefined;
       if (Array.isArray(labels)) {
-        labelKeys = await helper.resolveLabelKeys(
-          defaults.appview,
-          config.repoDid,
-          labels,
-        );
+        labelKeys = await helper.resolveLabelKeys(config.repo!, labels);
       }
 
       if (issues.length > 0) {
@@ -863,8 +770,7 @@ const platform: Platform = {
           if (issue.state === 'open' && issue.number !== activeIssue.number) {
             logger.warn({ issueNo: issue.number }, 'Closing duplicate issue');
             await helper.updateIssueRecord(
-              config.repoDid,
-              config.knotUrl,
+              config.repo!,
               resolveIssueRkey(issue.number!),
               { state: 'closed' },
             );
@@ -874,8 +780,7 @@ const platform: Platform = {
 
         const activeRkey = resolveIssueRkey(activeIssue.number!);
         const serverIssue = await helper.getIssueRecord(
-          config.repoDid,
-          config.knotUrl,
+          config.repo!,
           activeRkey,
         );
         const currentTitle = serverIssue
@@ -911,17 +816,12 @@ const platform: Platform = {
 
         if (shouldReOpen || currentState === 'open') {
           logger.debug(`Updating Issue #${activeIssue.number!}`);
-          await helper.updateIssueRecord(
-            config.repoDid,
-            config.knotUrl,
-            activeRkey,
-            {
-              title,
-              body,
-              state: 'open',
-              ...(labelKeys === undefined ? {} : { labelKeys }),
-            },
-          );
+          await helper.updateIssueRecord(config.repo!, activeRkey, {
+            title,
+            body,
+            state: 'open',
+            ...(labelKeys === undefined ? {} : { labelKeys }),
+          });
           activeIssue.title = title;
           activeIssue.body = body;
           activeIssue.state = 'open';
@@ -930,8 +830,7 @@ const platform: Platform = {
       }
 
       const created = await helper.createIssueRecord(
-        config.repoDid,
-        config.knotUrl,
+        config.repo!,
         title,
         body,
         labelKeys,
@@ -967,8 +866,7 @@ const platform: Platform = {
     for (const issue of issueList) {
       if (issue.state === 'open' && issue.title === title) {
         await helper.updateIssueRecord(
-          config.repoDid,
-          config.knotUrl,
+          config.repo!,
           resolveIssueRkey(issue.number!),
           { state: 'closed' },
         );

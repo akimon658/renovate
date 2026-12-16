@@ -1,8 +1,12 @@
 import type {
-  OrgTangledCiDefs,
+  PipelineHandle,
+  RepoHandle,
+  WorkflowHandle,
+} from '@tangled-org/sdk';
+import type {
   OrgTangledReviewPatch,
   OrgTangledTrackTicket,
-} from '@atcute/tangled';
+} from '@tangled-org/sdk/lexicons';
 
 /**
  * Internal configuration state for a Tangled repository.
@@ -10,38 +14,22 @@ import type {
  */
 export interface TangledRepoConfig {
   repository: string;
-  ownerDid: string;
   repoDid: string;
   repoName: string;
   knotHost: string;
-  knotUrl: string;
   defaultBranch: string;
-  spindleDid?: string;
-  /** Resolved Spindle URL; `undefined` while unresolved, `null` if resolution failed. */
-  spindleUrl?: string | null;
+  repo?: RepoHandle<any>;
 }
 
 /**
- * Resolved reference to a Tangled repository.
+ * A single CI pipeline for a repository commit, read from its Spindle.
  */
-export interface TangledRepoRef {
-  knot: string;
-  knotUrl: string;
-  repoDid: string;
-  name: string;
-  defaultBranch?: string;
-  spindleDid?: string;
-}
-
-/**
- * A single CI pipeline returned by `org.tangled.ci.queryPipelines`.
- */
-export type TangledPipeline = OrgTangledCiDefs.Pipeline;
+export type TangledPipeline = PipelineHandle;
 
 /**
  * A single workflow run inside a CI pipeline.
  */
-export type TangledWorkflowRun = OrgTangledCiDefs.WorkflowRun;
+export type TangledWorkflowRun = WorkflowHandle;
 
 /**
  * A single `org.tangled.review.patch` round.
